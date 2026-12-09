@@ -115,7 +115,7 @@ def main():
     kb = lambda words, bits: words * bits / 8 / 1024   # noqa: E731
     P = cfg["NPE_P"]
     po, pi, pc = cfg["NPE_PO"], cfg["NPE_PI"], cfg["NPE_PC"]
-    q_bits = (104 if cfg["NPE_HAS_ADD"] else 72) * P * po
+    q_bits = (104 if cfg["NPE_HAS_ADD"] else 72) * P * cfg["NPE_RQC"]
     print(f"wrote {out}/npe_config.h and load.bin: {len(prog)} instructions, {n_out} outputs")
     print(f"  PO {po}, PI {pi}, PC {pc}, RQ {cfg['NPE_RQ']}, RQC {cfg['NPE_RQC']}, NB {cfg['NPE_NB']}; memories for {a.board}: "
           + ", ".join(f"{k} {v}" for k, v in cfg.items() if k.startswith("NPE_IMPL_")).replace("NPE_IMPL_", "")
@@ -126,7 +126,7 @@ def main():
               f"ring {cfg['NPE_W_RING']} words ({kb(cfg['NPE_W_RING'], wb):.0f} KB) after "
               f"{kb(cfg['NPE_W_RING_BASE'], wb):.0f} KB resident")
     print(f"  W {kb(cfg['NPE_W_WORDS'], 8 * P * P * po * pi):.0f} KB, WD {kb(cfg['NPE_WD_WORDS'], 8 * P * pc):.0f} KB, "
-          f"Q {kb(cfg['NPE_Q_WORDS'], q_bits):.0f} KB, QD {kb(cfg['NPE_QD_WORDS'], 72 * P * pc):.0f} KB, IN {cfg['NPE_IN_PIXELS'] * cfg['NPE_IN_C'] / 1024:.0f} KB")
+          f"Q {kb(cfg['NPE_Q_WORDS'], q_bits):.0f} KB, QD {kb(cfg['NPE_QD_WORDS'], 72 * P * cfg['NPE_RQ']):.0f} KB, IN {cfg['NPE_IN_PIXELS'] * cfg['NPE_IN_C'] / 1024:.0f} KB")
     print("  " + ", ".join(f"{b} {kb(cfg[f'NPE_BUF_{b}_WORDS'], 8 * P):.0f} KB"
                            for b in ("S0", "A", "B", "C")) + f", V {kb(cfg['NPE_V_WORDS'], 32 * P):.0f} KB")
 

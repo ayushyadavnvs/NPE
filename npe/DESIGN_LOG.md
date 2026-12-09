@@ -1,0 +1,198 @@
+# NPE design change log
+
+This log records every design change to the main IP. It starts at the original bird-vs-drone ShuffleNet IP and runs to the generic engine. Newest entries are at the bottom. Each entry gives:
+- the commit,
+- what changed in the hardware (HLS) and the compiler,
+- why it changed,
+- how it was verified,
+- what it did to speed and resources.
+
+Results are for the KV260 at a 5 ns target clock, from Vitis HLS 2022.2 csynth unless an entry says otherwise. "Model fps" comes from the cycle model (npe/compiler/cycles.py), which matched RTL co-sim within 0.3%.
+
+Knob notation: a build is identified as PO/PI/PC/RQ/RQC.
+
+| Knob | Meaning |
+|---|---|
+| PO | dense conv output words per cycle |
+| PI | dense conv input words per cycle |
+| PC | depthwise / pool channel words per cycle |
+| RQ | depthwise words requantized per cycle |
+| RQC | conv words requantized per cycle |
+
+A word is P = 8 int8 channels.
+
+---
+
+## Part 1: History up to 2026-12-09
+
+### 0. Starting point: bird-vs-drone IP (main, 59cab8a)
+Location: `older_shufflnet_work/src`. Top level: `bird_drone_accel`.
+
+The design was a fixed ShuffleNetV2 x0.5, 224x224, 3-class (other / bird / drone) accelerator.
+
+- **Stem dataflow pipeline:** AXI-Stream RGB pixels go through conv1 (3x3, s2) with line buffers, then a 3x3 s2 maxpool, then the unit engine. The stem never stores a full map.
+- **Unit engine:** a hard-coded program of ShuffleNet units (`unit_program.h`, made by `tools/gen_weights.py`) runs on these units:
+  - one pointwise unit: 8 in x 16 out channels per cycle,
+  - one 3x3 depthwise unit,
+  - a separate concat + channel-shuffle "merge" pass,
+  - a GAP + FC head.
+- **Buffers:** X, T1, T2, B1, B2, all with ShuffleNet-specific roles.
+- **Memories:** PW_W, DW_W, PW_Q, DW_Q, FC_W, FC_B, loaded over a 64-bit AXI-Stream.
+- **Results:** 3.924 ns, so timing was missed by 0.27 ns in unit_pw. Worst case 5.43M cycles. LUT 48.5k, DSP 304, BRAM18 161, URAM 21.
+- **Main limits:** MACs were busy only about 45% of the time, the merge pass cost an extra pass over every unit, and the design ran nothing but ShuffleNet.
+
+### 1. CPU C-simulation harness (627b06a)
+- **Change:** a g++ C-sim with the open-source ap_int headers, run against the 104 golden images.
+- **Why:** to check every later change bit-exact without Vitis.
+- **Verified:** 104/104 bit-exact.
+
+### 2. Cycle model (1b26334)
+- **Change:** `tools/ppa_model.py` estimates the cycles of an engine change before the RTL is written.
+
+### 3. Merge folded into pw2 writes (6eedcd6)
+- **Change:** each unit's pw2 now writes the concatenated, shuffled output straight into X, interleaved with branch 1. Output pairs are walked highest first, so the in-place write is safe.
+- **Removed:** the separate merge pass and buffer B2.
+- **Effect:** engine ideal cycles went from 347,653 to 305,317 (-12%), and the program from 72 to 56 layers.
+- **Verified:** 104/104 bit-exact.
+
+### 4. Explicit X banks (b55017e)
+- **Change:** X became `X[2][N/2]` (even / odd words). Each bank gets exactly one read and one write statement per iteration. A downsample unit now runs pw1 before b1.pw, which removed buffer B1 from the pointwise path.
+- **Why:** the cyclic ARRAY_PARTITION had pushed pw_loop to II=2.
+- **Effect:**
+  - pw_loop at II=1
+  - 3.643 ns, timing met
+  - 4.23M cycles worst case (-22%)
+  - BRAM18 133 (-28)
+  - LUT 47.7k
+- **Lesson:** use explicit bank arrays, not cyclic partitioning with run-time addresses.
+
+### 5. Generic ISA and NumPy reference (11358b4)
+- **Change:** a layer-level instruction set (41 fields: op, buffers, shapes, strides, padding, signedness, epilogue) and a NumPy reference interpreter (`npe/ref/isa_ref.py`). ShuffleNet was lowered to it.
+- **Why:** to run a set of models from ONNX instead of one hard-wired network.
+
+### 6. Generic HLS engine, step by step
+All of these run on the CPU test `npe.tests.test_engine`.
+
+| Commit | Change |
+|---|---|
+| 9b93390 | Decoder and 1x1 conv unit: 8x8 MACs per cycle, any stride. Interleave (concat + shuffle) in place, as in fix 3. Banked buffers A/B/C. |
+| 4293510 | Conv unit handles any KxK kernel, any stride and asymmetric padding. PAD_CONST word. IN image buffer and buffer S0. The stem is now an ordinary instruction. |
+| 42758a0 | Depthwise unit (P MACs per cycle, any kernel and stride) with its own WD/QD memories. |
+| 74b00d3 | Max pool, GAP and FC as separate units (ayush asked for GAP and FC to be separate). The OUT stream is int32. ShuffleNet runs end to end on the engine, 104/104 bit-exact. |
+| 7c0b738 | AXI top level `npe_top`, `build.py` (writes npe_config.h and load.bin) and csynth.tcl. |
+
+The top level `npe_top` has:
+- an AXI-Lite control port: mode, count, n_out,
+- `load_in`: 64-bit beats that fill PROG/W/WD/Q/QD,
+- `img_in`: the image,
+- `out`: the int32 results, with TLAST.
+
+**7c0b738 csynth:** all loops II=1, 3.619 ns, LUT 41.6k (35%), DSP 194, BRAM18 59, URAM 47 (73%).
+
+**Compared with the old IP:** fewer LUTs and DSPs, a faster clock, and any CNN built from the supported ops. The price is more URAM, because the whole program's weights and maps stay on chip.
+
+### 7. Fused residual ADD and ReLU6 (624938a)
+- **Change:** the conv epilogue computes `out = clamp((acc*M + b*Mb + rnd) >> S)`. Mb is stored in Q only when the build has ADD layers (NPE_HAS_ADD). The epilogue also supports ReLU6 (act_max).
+- **Why:** MobileNetV2 and ResNet need residual adds.
+- **Verified:** bit-exact on a MobileNetV2-shaped test net.
+- **Effect:** the ShuffleNet build is unchanged at 41.7k LUT. The MNV2 x0.5@96 build is 42.7k LUT.
+
+### 8. Parallelism knobs (40add83)
+- **Change:**
+  - PO/PI/PC set the MAC parallelism (P·P·PO·PI conv MACs).
+  - Feature buffers are split into NB banks: a power of 2, at least max(2PO, PI, PC). Word w goes to bank w%NB.
+  - `memplan.py` chooses URAM, BRAM or LUTRAM for each memory per board.
+- **Why:** MACs were under-used, and each board needs its own size.
+
+### 9. Shared requant: depthwise RQ (0aa96fe) and conv RQC (c9b4250)
+- **Change:** a finished group's sums go to pending registers. They are requantized RQ (or RQC) words per cycle while the next group computes. Conv groups that are too short are stretched with idle cycles. Buffers a unit doesn't use are read at address 0.
+- **Why:** requantizing every lane every cycle cost about 1.3k LUT and 3.6 DSP per lane. PC=8 builds were at 110-153% LUT.
+- **Effect:** 4/1/8/1/1 fits: LUT 85%, 502 fps @200 MHz. The clock estimate went from 3.63 to 4.03 ns.
+
+### 10. Conv loop order: output group outermost (b25a60b)
+- **Change:** the conv loop order is now og, pixel, ky, kx, ig. Each group's weights are used for every pixel before moving on.
+- **Why:** this is needed for DRAM weight streaming, since each weight is then fetched once per frame.
+- **Effect:** model fps 4/1/8 619, 4/2/8 719. csynth 4/2/8: LUT 92%, BRAM 93%.
+
+### 11. Faster image path, board files (575d545)
+- **Change:**
+  - IN is banked to PPB (4) pixels per AXI beat.
+  - The stem packs P/IN_C pixels per conv word, which speeds up the 3-channel stem.
+  - `board/bd_kv260.tcl` (block design: PS, 2 DMAs, engine) and `board/npe_driver.py` (PYNQ).
+- **csynth:**
+
+| Build | LUT | BRAM | URAM | DSP |
+|---|---|---|---|---|
+| 4/1/8 | 82% | 75% | 95% | 30% |
+| 4/2/8 | 93% | 93% | 87% | 40% |
+
+The clock estimate was 4.03 ns.
+
+- **RTL co-sim PASS at 4/2/8/1/1:**
+  - ShuffleNet: 278,435 cycles, 718 fps.
+  - MNV2 x0.5: 150,392 cycles, 1,330 fps.
+
+### 12. DRAM weight streaming (7b02604 to 5e36e88, merged in 8c3cfe6)
+- **Change:**
+  - New instruction field `w_stream`.
+  - The streamed layers' W words live in DRAM (`weights_dram.bin`). Only their Q words stay on chip.
+  - A separate `npe_wfetch` IP (m_axi, 4 KB bursts) feeds npe_top's new `w_in` AXI-Stream into a ring at the end of W.
+  - The conv and depthwise loops take in one beat per cycle while the ring has room. A streamed conv waits until a group is in, then reuses it for every pixel.
+  - Timing fixes in the conv unit: registered flags, constant-slice Q selection, and ring address = W address + a per-group offset.
+  - `build.py --stream none|all|auto`.
+- **Why:** MobileNetV2 1.0 and larger models do not fit on chip.
+- **Co-sim PASS at 4/1/8/1/1 with all layers streamed (5ccff7b):**
+
+| Model | Cycles | fps | LUT | BRAM | URAM | Clock |
+|---|---|---|---|---|---|---|
+| ShuffleNet | 323,615 | 618 | 85% | 95% | 100% | 4.163 ns |
+| MNV2 1.0@128 | 566,669 | 353 | 94% | 81% | 87% | 4.163 ns |
+
+  The wfetch IP alone is 2.9k LUT at 3.65 ns.
+- **Open problem:** utilization is still high after streaming. The causes, which part 2 addresses:
+  - All activations stay on chip.
+  - URAM is used in whole 8-bank groups.
+  - Q/QD are very wide and shallow.
+  - The planner fills whatever URAM is freed.
+  - Each unit has its own buffer read/write network.
+
+---
+
+## Part 2: Resource fixes (approved by ayush on 2026-12-09)
+`npe/DESIGN_LOG.md` gets one entry per fix below, written as it lands.
+
+### R1. Q and QD hold one requant cycle per word
+- **HLS:**
+  - `npe_qword_t` is RQC quant blocks wide (was PO blocks), and `npe_qdword_t` is RQ blocks wide (was PC blocks). These are defined in `npe_types.h`.
+  - A conv output group takes `NPE_QG = ceil(PO/RQC)` consecutive Q words. A depthwise channel group takes `NPE_QDG = ceil(PC/RQ)` QD words.
+  - The requant stage reads block j of word `pend_q` with a constant slice, and steps `pend_q` by one each time it moves on by RQC (or RQ) words.
+  - The per-block select multiplexer in `npe_conv.h` and `npe_dwconv.h` is gone.
+- **Compiler:**
+  - `pack.py` writes Q and QD in the new layout and zero-pads past PO/PC.
+  - FC Q words are padded to the new width.
+  - `memplan.py` and `build.py` use the new widths.
+- **Why:** each cycle reads only the blocks it requantizes. At 4/x/8/1/1, Q goes from 2304 to 576 bits wide and QD from 4608 to 576 bits. The memory is deeper and narrower and takes fewer RAM columns. The block-select multiplexers disappear.
+- **Verified:** CPU bit-exact for ShuffleNet, MobileNetV2 and random layers, at 1/1/1/1/1, 4/1/8/1/1, 4/2/8/1/1, 2/1/8/2/2 and 4/1/8/3/3. Settings where RQ and RQC do not divide PO and PC are included. The resulting csynth numbers are in R2.
+
+### R2. Balanced memory planner with margin
+- **Compiler (`memplan.py`):** the planner used to pick the plan with the fewest LUTRAM LUTs. That filled URAM to 95-100%. It now picks the plan whose fuller RAM (URAM or BRAM, as a share of the board) is least full, then the fewest LUTRAM LUTs, then the fewest blocks. It tries three budgets in order:
+  1. 15% of URAM and BRAM kept free, LUTRAM at most 5% of LUTs.
+  2. Full RAM budgets, LUTRAM at most 5% of LUTs.
+  3. LUTRAM at most 25% of LUTs.
+- **R3 is part of this fix:** a feature buffer whose banks are shallow now goes to BRAM, instead of each bank taking a whole URAM. Before, the planner chose URAM for every buffer because it had room.
+- **Memory estimates at x/x/8/1/1 (before → after):**
+
+| Build | URAM | BRAM36 | LUTRAM LUTs |
+|---|---|---|---|
+| ShuffleNet resident 4/1/8 | 61 → 53 | 104 → 104 | 6.1k → 5.0k |
+| ShuffleNet streamed 4/1/8 | 64 → 40 | 125 → 85 | 0 → 5.0k |
+| ShuffleNet streamed 4/2/8 | 56 → 48 | 97 → 97 | 6.1k → 0 |
+| MNV2 1.0@128 streamed 4/1/8 | 56 → 52 | 104 → 117 | 12.3k → 0 |
+| MNV2 x0.5@96 resident 4/1/8 | 57 → 41 | 78 → 95 | 6.1k → 0 |
+
+- **Verified:** CPU bit-exact as in R1. Top-level C sim also passed:
+  - ShuffleNet streamed 4/1/8/1/1: 10/10.
+  - ShuffleNet 4/2/8/2/3: 10/10.
+  - MNV2 1.0@128 streamed with a 30%-starved weight stream: 2/2.
+  - MNV2 x0.5 4/2/8/1/1: 2/2.
+- csynth results will be added when they come back.

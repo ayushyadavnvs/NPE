@@ -15,15 +15,17 @@ requantized per cycle).
      ((po * PI + k) * P + o) * P + c. Words past the layer's channels are 0.
      A PAD_CONST layer has one more word after its weights: the padding
      value of each input channel in its low P bytes.
-  Q  dense conv constants. One word = PO blocks, block po for output word
-     PO*og+po: P int32 biases, P int32 multipliers M, P uint8 shifts S and,
-     only in builds whose program uses the ADD epilogue, P int32 residual
-     multipliers Mb (zero for layers without ADD). Word q_base + og.
+  Q  dense conv constants. One word = RQC blocks (the words requantized in
+     one cycle); output group og takes QG = ceil(PO / RQC) words from
+     q_base + og * QG, and block j of its word i is for output word
+     PO*og + RQC*i + j (zero past PO): P int32 biases, P int32 multipliers M,
+     P uint8 shifts S and, only in builds whose program uses the ADD
+     epilogue, P int32 residual multipliers Mb (zero for layers without ADD).
   WD depthwise weights. One word = one kernel tap of PC channel words:
      word w_base + cg * kh * kw + ky * kw + kx holds weight[P*(PC*cg+k) + c]
      of tap (ky, kx) in byte P * k + c.
-  QD depthwise constants: one word = PC blocks of P x (bias, M, S), word
-     q_base + cg.
+  QD depthwise constants: one word = RQ blocks of P x (bias, M, S); channel
+     group cg takes ceil(PC / RQ) words from q_base + cg * ceil(PC / RQ).
 
   WS   weights of streamed layers (w_stream = 1), in DRAM, not on chip. The
      engine takes them as one stream, in use order (npe/hls/npe_wstream.h):
@@ -177,15 +179,15 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
             continue
         p = params[I.w_base]
         if is_fc(I):
-            hw.append(pack_fc(I, p, mem, add, po, pi))
+            hw.append(pack_fc(I, p, mem, add, po, pi, rqc))
         elif is_depthwise(I):
             assert I.kh * I.kw * rq >= pc, \
                 f"depthwise {I.kh}x{I.kw} cannot requantize {pc} words in time at RQ={rq}"
-            hw.append(pack_depthwise(I, p, mem, pc))
+            hw.append(pack_depthwise(I, p, mem, pc, rq))
         elif n in stream:
             assert streamable(I), f"layer {n} cannot stream its weights"
             tmp = {"W": [], "Q": mem["Q"]}
-            J = pack_conv(I, p, tmp, add, po, pi, ppw)
+            J = pack_conv(I, p, tmp, add, po, pi, ppw, rqc)
             per = I.kh * I.kw * cdiv(cdiv(I.a_c, P), pi)
             groups = [tmp["W"][g * per:(g + 1) * per] for g in range(cdiv(I.o_c // P, po))]
             for g in reversed(groups):          # the engine walks og downwards
@@ -193,7 +195,7 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
             group_max = max(group_max, per)
             hw.append(dataclasses.replace(J, w_base=0, w_stream=1))
         else:
-            hw.append(pack_conv(I, p, mem, add, po, pi, ppw))
+            hw.append(pack_conv(I, p, mem, add, po, pi, ppw, rqc))
 
     def buf_words(elems):   # NB banks, plus NB words of slack for vector reads
         return cdiv(cdiv(elems, P) + nb, nb) * nb
@@ -224,7 +226,7 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
         beat *= 2
     cfg["NPE_IN_BEAT_BITS"] = beat             # image AXI-Stream width
     cfg["NPE_IN_PIXELS"] = max(peak.get(isa.BUF_IN, 0) // cfg["NPE_IN_C"], 1)
-    width = {"W": P * P * po * pi, "WD": P * pc, "Q": ql * po, "QD": 9 * P * pc, "WS": P * P * po * pi}
+    width = {"W": P * P * po * pi, "WD": P * pc, "Q": ql * rqc, "QD": 9 * P * rq, "WS": P * P * po * pi}
     mems = {k: np.frombuffer(b"".join(mem[k]), np.uint8).reshape(-1, width[k]) for k in mem}
     return hw, mems, cfg, skipped
 
@@ -250,7 +252,7 @@ def check_quant(p):
         assert np.abs(np.asarray(p["Mb"]).astype(np.int64)).max() < 2 ** 31
 
 
-def pack_conv(I, p, mem, add, po, pi, ppw=1):
+def pack_conv(I, p, mem, add, po, pi, ppw=1, rqc=None):
     """An image layer (reading IN) packs ppw pixels of a kernel row into one
     input word: lane s * a_c + c holds channel c of kernel column
     kx * ppw + s, so a kernel row takes kw_c = ceil(kw / ppw) words."""
@@ -279,8 +281,11 @@ def pack_conv(I, p, mem, add, po, pi, ppw=1):
                     blk = w[og * po * P:(og + 1) * po * P, ky, kx, ig * pi * P:(ig + 1) * pi * P]
                     blk = blk.reshape(po, P, pi, P).transpose(0, 2, 1, 3)
                     mem["W"].append(blk.astype(np.int8).tobytes())
-        mem["Q"].append(b"".join(quant_block(p, range(P * (po * og + j), P * (po * og + j + 1)), add)
-                                 for j in range(po)))
+        rqc = rqc or po   # Q word = RQC blocks, the requant of one cycle
+        for j0 in range(0, po, rqc):
+            mem["Q"].append(b"".join(quant_block(p, range(P * (po * og + j), P * (po * og + j + 1)), add)
+                                     if j < po else quant_block({}, [], add)
+                                     for j in range(j0, j0 + rqc)))
     if I.pad_mode == isa.PAD_CONST:
         pad = np.zeros(P * P * po * pi, np.uint8)
         pad[:I.a_c] = np.broadcast_to(np.asarray(p["pad"]), I.a_c) & 0xFF
@@ -289,14 +294,14 @@ def pack_conv(I, p, mem, add, po, pi, ppw=1):
     return dataclasses.replace(I, w_base=w_base, q_base=q_base)
 
 
-def pack_fc(I, p, mem, add, po, pi):
+def pack_fc(I, p, mem, add, po, pi, rqc=None):
     cout_p = cdiv(I.o_c, P) * P                            # padded to words
     w = np.zeros((cout_p, I.a_c), np.int64)
     w[:I.o_c] = np.asarray(p["w"]).reshape(I.o_c, I.a_c)
     assert w.min() >= -128 and w.max() <= 127
     assert np.abs(np.asarray(p["bias"]).astype(np.int64)).max() < 2 ** 31
     w_base, q_base = len(mem["W"]), len(mem["Q"])
-    wbytes, qbytes = P * P * po * pi, (13 if add else 9) * P * po
+    wbytes, qbytes = P * P * po * pi, (13 if add else 9) * P * (rqc or po)
     for ob in range(cout_p // P):
         for iw in range(I.a_c // P):
             blk = w[P * ob:P * ob + P, P * iw:P * iw + P].astype(np.int8).tobytes()
@@ -307,7 +312,7 @@ def pack_fc(I, p, mem, add, po, pi):
     return dataclasses.replace(I, w_base=w_base, q_base=q_base)
 
 
-def pack_depthwise(I, p, mem, pc):
+def pack_depthwise(I, p, mem, pc, rq=None):
     check_quant(p)
     ch_g = cdiv(I.o_c // P, pc)
     w = np.zeros((ch_g * pc * P, I.kh, I.kw), np.int64)   # one kernel per channel
@@ -319,8 +324,11 @@ def pack_depthwise(I, p, mem, pc):
         for ky in range(I.kh):
             for kx in range(I.kw):
                 mem["WD"].append(w[ch, ky, kx].astype(np.int8).tobytes())
-        mem["QD"].append(b"".join(quant_block(p, range(P * (pc * cg + j), P * (pc * cg + j + 1)), False)
-                                  for j in range(pc)))
+        rq = rq or pc     # QD word = RQ blocks, the requant of one cycle
+        for j0 in range(0, pc, rq):
+            mem["QD"].append(b"".join(quant_block(p, range(P * (pc * cg + j), P * (pc * cg + j + 1)), False)
+                                      if j < pc else quant_block({}, [], False)
+                                      for j in range(j0, j0 + rq)))
     assert len(mem["WD"]) <= 1 << 16 and q_base < 1 << 16
     return dataclasses.replace(I, w_base=w_base, q_base=q_base)
 

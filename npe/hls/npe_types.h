@@ -31,9 +31,14 @@ typedef ap_uint<8 * NPE_P> npe_word_t;          // P channels of one pixel
 typedef ap_uint<8 * NPE_P * NPE_P * NPE_PO * NPE_PI> npe_wword_t;
 // quant lanes of one output word: P x (bias, M, S), plus P x Mb with ADD
 #define NPE_QL ((NPE_HAS_ADD ? 104 : 72) * NPE_P)
-typedef ap_uint<NPE_QL * NPE_PO> npe_qword_t;   // PO output words
+// Q and QD words hold the quant blocks requantized in one cycle: RQC (conv)
+// and RQ (depthwise) output words. A group of PO (PC) output words takes
+// NPE_QG (NPE_QDG) consecutive words.
+#define NPE_QG ((NPE_PO + NPE_RQC - 1) / NPE_RQC)
+#define NPE_QDG ((NPE_PC + NPE_RQ - 1) / NPE_RQ)
+typedef ap_uint<NPE_QL * NPE_RQC> npe_qword_t;  // RQC output words
 typedef ap_uint<8 * NPE_P * NPE_PC> npe_dwword_t; // one tap of PC words
-typedef ap_uint<72 * NPE_P * NPE_PC> npe_qdword_t; // depthwise quant, PC words
+typedef ap_uint<72 * NPE_P * NPE_RQ> npe_qdword_t; // depthwise quant, RQ words
 typedef ap_int<32> npe_acc_t;                   // MAC accumulator
 typedef ap_uint<32 * NPE_P> npe_vword_t;        // P int32 (buffer V)
 

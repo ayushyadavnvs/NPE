@@ -3,9 +3,9 @@ on-chip memory of a build uses, so the build fits its board. Wider knobs
 (npe/hls/npe_types.h) make W, Q, WD, QD wider and the feature buffers more
 banked, which changes the best mapping.
 
-Every combination is tried (9 memories, 2 or 3 choices each) and the one
-that fits the board with the fewest LUTRAM LUTs, then the fewest RAM
-blocks, wins. The counts are the usual primitive tiling estimates; Vitis
+Every combination is tried (9 memories, 2 or 3 choices each). The one
+whose fullest resource is least full wins, so URAM, BRAM and LUTs fill
+evenly, keeping a margin free when it can. The counts are the usual primitive tiling estimates; Vitis
 reports the real numbers.
 """
 import itertools
@@ -15,7 +15,10 @@ from npe.compiler import isa
 
 P = 8
 # UltraRAM, block RAM (36 Kb), LUT budgets; BRAM keeps 10% for the rest of
-# the design (FIFOs, AXI).
+# the design (FIFOs, AXI), LUTRAM may use 25% of the LUTs. MARGIN of each
+# budget is kept free when possible.
+MARGIN = 0.15
+LUTRAM_TIGHT = 0.05
 BOARDS = {
     "kv260": dict(part="xck26-sfvc784-2LV-c", uram=64, bram=144, lut=117120),
     "zcu104": dict(part="xczu7ev-ffvc1156-2-e", uram=96, bram=312, lut=230400),
@@ -48,8 +51,8 @@ def memories(cfg):
     m["IN"] = (ppb, 8 * cfg["NPE_IN_C"], -(-cfg["NPE_IN_PIXELS"] // ppb) + 1, False)
     m["W"] = (1, 8 * P * P * po * pi, cfg["NPE_W_WORDS"], False)
     m["WD"] = (1, 8 * P * pc, cfg["NPE_WD_WORDS"], False)
-    m["Q"] = (1, ql * po, cfg["NPE_Q_WORDS"], False)
-    m["QD"] = (1, 72 * P * pc, cfg["NPE_QD_WORDS"], False)
+    m["Q"] = (1, ql * cfg.get("NPE_RQC", po), cfg["NPE_Q_WORDS"], False)
+    m["QD"] = (1, 72 * P * cfg.get("NPE_RQ", pc), cfg["NPE_QD_WORDS"], False)
     return m
 
 
@@ -75,19 +78,29 @@ def plan(cfg, board="kv260", no_uram=False):
         if not mems[n][3] and mems[n][2] <= 1024:   # small read-only memories
             c.append("lutram")
         choices.append(c)
-    best = None
-    for combo in itertools.product(*choices):
-        u = br = lut = 0
-        for n, impl in zip(names, combo):
-            cu, cb, cl = cost(mems[n], impl)
-            u, br, lut = u + cu, br + cb, lut + cl
-        if u > b["uram"] or br > 0.9 * b["bram"] or lut > 0.25 * b["lut"]:
-            continue
-        key = (lut, u + br)
-        if best is None or key < best[0]:
-            best = (key, dict(zip(names, combo)), (u, br, lut))
-    if best is None:
-        raise ValueError(f"this build does not fit {board}: memories {mems}")
+    # Balanced: the plan whose fuller RAM (URAM or BRAM, as a share of the
+    # board's) is least full wins, then the fewest LUTRAM LUTs, then the
+    # fewest blocks. LUTs are usually the scarcest resource (the datapath
+    # uses most of them), so LUTRAM first gets only LUTRAM_TIGHT of them.
+    # The first pass also keeps MARGIN of URAM and BRAM free for place and
+    # route; if nothing fits, the full RAM budgets, then 25% LUTRAM, are
+    # tried.
+    for margin, lut_share in ((MARGIN, LUTRAM_TIGHT), (0.0, LUTRAM_TIGHT), (0.0, 0.25)):
+        caps = (b["uram"] * (1 - margin), 0.9 * b["bram"] * (1 - margin), lut_share * b["lut"])
+        best = None
+        for combo in itertools.product(*choices):
+            u = br = lut = 0
+            for n, impl in zip(names, combo):
+                cu, cb, cl = cost(mems[n], impl)
+                u, br, lut = u + cu, br + cb, lut + cl
+            if u > caps[0] or br > caps[1] or lut > caps[2]:
+                continue
+            fill = max(u / b["uram"] if b["uram"] else 0, br / b["bram"])
+            key = (round(fill, 3), lut, u + br)
+            if best is None or key < best[0]:
+                best = (key, dict(zip(names, combo)), (u, br, lut))
+        if best is not None:
+            break
     return best[1], best[2]
 
 

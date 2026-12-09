@@ -54,7 +54,7 @@ inline void npe_dwconv(const npe_dec_t &d, NPE_BUF_PARAMS, NPE_MEM_PARAMS) {
   int a_tap = a_origin;    // address of tap (ky, kx), group cg
   int o_pixel = d.o_first; // output word address of the current pixel
   int w_addr = d.w_base;   // next WD word
-  int q_addr = d.q_base;   // QD word of the current channel group
+  int q_addr = d.q_base;   // first QD word of the current channel group
   // Pending group: its QD word, first output word, real words, and the next
   // of its words to requantize (pend_k >= pend_n: nothing pending).
   int pend_q = d.q_base, pend_o = 0, pend_n = 0, pend_k = 0;
@@ -87,20 +87,16 @@ dwconv_loop:
       dwconv_rq_lane:
         for (int c = 0; c < NPE_P; c++) {
           // word pend_k + j of the group; pend_k is a multiple of RQ
+          // (its quant block is block j of QD word pend_q)
           npe_acc_t sum = 0;
-          ap_int<32> M = 0;
-          ap_uint<6> S = 1;
-          npe_acc_t bias = 0;
         dwconv_rq_sel:
-          for (int k = j; k < NPE_PC; k += NPE_RQ) {
-            if (k - j == pend_k) {
+          for (int k = j; k < NPE_PC; k += NPE_RQ)
+            if (k - j == pend_k)
               sum = pend[k][c];
-              const int q = 72 * NPE_P * k;
-              bias = quant.range(q + 32 * c + 31, q + 32 * c);
-              M = quant.range(q + 32 * NPE_P + 32 * c + 31, q + 32 * NPE_P + 32 * c);
-              S = quant.range(q + 64 * NPE_P + 8 * c + 5, q + 64 * NPE_P + 8 * c);
-            }
-          }
+          const int q = 72 * NPE_P * j;
+          npe_acc_t bias = (ap_int<32>)quant.range(q + 32 * c + 31, q + 32 * c);
+          ap_int<32> M = quant.range(q + 32 * NPE_P + 32 * c + 31, q + 32 * NPE_P + 32 * c);
+          ap_uint<6> S = quant.range(q + 64 * NPE_P + 8 * c + 5, q + 64 * NPE_P + 8 * c);
           result[j].range(8 * c + 7, 8 * c) = npe_requant(sum + bias, M, S, d.lo, d.hi);
         }
       }
@@ -109,8 +105,10 @@ dwconv_loop:
     if (n_wr > NPE_RQ)
       n_wr = NPE_RQ;
     npe_write_o(d, S0, A, B, C, n_wr > 0, pend_o + pend_k, n_wr, result);
-    if (pend_k < pend_n)
+    if (pend_k < pend_n) {
       pend_k += NPE_RQ;
+      pend_q++; // QD word of the next RQ words
+    }
 
     // Multiply-accumulate one tap of PC words.
     npe_dwword_t weights = WD[w_addr];
@@ -154,7 +152,7 @@ dwconv_loop:
         ky = 0;
         if (cg != d.ch_g - 1) {
           cg++;
-          q_addr++;
+          q_addr += NPE_QDG;
         } else {
           cg = 0;
           q_addr = d.q_base;

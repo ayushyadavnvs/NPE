@@ -194,13 +194,9 @@ conv_loop:
         if (k - j == pend_k)
           bw = pend_b[k];
       rb[j] = bw;
-      // Quant block of that word: PO constant slices, one picked (a run-time
-      // shift of the whole Q word costs ~50k LUT at PO 4).
-      ap_uint<NPE_QL> qs = 0;
-    conv_rq_q:
-      for (int k = j; k < NPE_PO; k += NPE_RQC)
-        if (k - j == pend_k)
-          qs = quant.range(k * NPE_QL + NPE_QL - 1, k * NPE_QL);
+      // Its quant block: block j of Q word pend_q (a Q word holds the RQC
+      // blocks requantized in one cycle).
+      ap_uint<NPE_QL> qs = quant.range(j * NPE_QL + NPE_QL - 1, j * NPE_QL);
     conv_rq_lane:
       for (int o = 0; o < NPE_P; o++) {
         npe_acc_t sum = 0, bias = 0;
@@ -254,8 +250,10 @@ conv_loop:
     npe_write_o(d, S0, A, B, C, n_wr > 0,
                 pend_o + (d.interleave ? 2 * pend_k : pend_k),
                 d.interleave ? 2 * n_wr : n_wr, ov);
-    if (pend_k < pend_n)
+    if (pend_k < pend_n) {
       pend_k += NPE_RQC;
+      pend_q++; // Q word of the next RQC words
+    }
 
     // Multiply-accumulate: PO x P outputs, PI x P inputs.
     npe_wword_t weights =
@@ -285,7 +283,7 @@ conv_loop:
       int n_real = d.cout_w - og * NPE_PO;
       pend_n = n_real > NPE_PO ? NPE_PO : n_real;
       pend_k = 0;
-      pend_q = d.q_base + og;
+      pend_q = d.q_base + og * NPE_QG;
       pend_o = o_pixel + (d.interleave ? 2 * NPE_PO * og : NPE_PO * og);
     }
     if (!step || wait)
