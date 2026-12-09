@@ -4,8 +4,19 @@
 #include "npe_mem.h"
 #include "npe_wstream.h"
 
-// Depthwise convolution: every channel is convolved with its own kh x kw
-// kernel (groups = channels). Any kernel size, stride and zero padding.
+// The window unit: depthwise convolution, max pool and global average pool
+// (GAP), which all walk a kh x kw window per channel. One unit, so the three
+// share one buffer read network, one write network and one address
+// generator.
+//
+// Depthwise: every channel is convolved with its own kh x kw kernel
+// (groups = channels). Any kernel size, stride and zero padding.
+// Max pool: the lane-wise maximum over the window instead of the sum of
+// products; padding positions are skipped. The PC words of a group are
+// written in its last tap cycle, with no requantization.
+// GAP: one window of a_h x a_w with weight 1, and one channel word per group
+// (the decoder sets that up); the int32 sums of the word go to buffer V in
+// its last tap cycle. One input word per cycle, as before.
 //
 // Each clock cycle reads PC consecutive channel words of one input pixel and
 // multiplies them lane by lane with one kernel tap of those channels: P * PC
@@ -28,6 +39,7 @@
 // layers, if the ring has room (npe_wstream.h).
 inline void npe_dwconv(const npe_dec_t &d, NPE_BUF_PARAMS, NPE_MEM_PARAMS) {
 #pragma HLS INLINE off
+  const bool is_dw = d.run_dw, is_pool = d.run_pool, is_gap = d.run_gap;
   npe_acc_t acc[NPE_PC][NPE_P]; // running sums of the current channel group
 #pragma HLS ARRAY_PARTITION variable = acc complete dim = 0
   npe_acc_t pend[NPE_PC][NPE_P]; // sums of the last finished group
@@ -42,9 +54,11 @@ inline void npe_dwconv(const npe_dec_t &d, NPE_BUF_PARAMS, NPE_MEM_PARAMS) {
   const int taps = d.kh * d.kw;
   const int steps = d.out_h * d.out_w * d.ch_g * taps;
   const int drain = (NPE_PC + NPE_RQ - 1) / NPE_RQ; // cycles to requant a group
-  const int total = steps + drain;
+  const int total = steps + (is_dw ? drain : 0);
+  const int grp = is_gap ? 1 : NPE_PC; // words per channel group
   int ox = 0;              // output pixel column
   int cg = 0;              // channel group
+  int cg_off = 0;          // its first word within the pixel: cg * grp
   int ky = 0, kx = 0;      // kernel position
   int iy0 = -d.pad_t, ix0 = -d.pad_l; // input position of tap (0, 0)
   const int a_origin = d.a_first - d.pad_t * d.a_line_step - d.pad_l * d.a_step;
@@ -104,41 +118,72 @@ dwconv_loop:
     int n_wr = pend_n - pend_k;
     if (n_wr > NPE_RQ)
       n_wr = NPE_RQ;
-    npe_write_o(d, S0, A, B, C, n_wr > 0, pend_o + pend_k, n_wr, result);
+    const int rq_addr = pend_o + pend_k; // written below, with the pool's
     if (pend_k < pend_n) {
       pend_k += NPE_RQ;
       pend_q++; // QD word of the next RQ words
     }
 
-    // Multiply-accumulate one tap of PC words.
+    // One tap of PC words: multiply-accumulate (depthwise; GAP with weight
+    // 1) or maximum (pool).
     npe_dwword_t weights = WD[w_addr];
+    npe_word_t pooled[NPE_NB]; // pool: the window maxima so far, as bytes
+    npe_vword_t sums = 0;      // GAP: the sums of word 0
   dwconv_word:
-    for (int k = 0; k < NPE_PC; k++) {
-      bool real = inside && (cg * NPE_PC + k < d.cout_w);
-      npe_word_t x = real ? av[k] : (npe_word_t)0;
-    dwconv_lane:
-      for (int c = 0; c < NPE_P; c++) {
-        int l = NPE_P * k + c; // lane within the group
-        ap_int<8> w = weights.range(8 * l + 7, 8 * l);
-        npe_acc_t sum = (first_tap ? (npe_acc_t)0 : acc[k][c]) + npe_lane(x, c, d.a_signed) * w;
-        acc[k][c] = sum;
-        if (step && last_tap)
-          pend[k][c] = sum;
+    for (int k = 0; k < NPE_NB; k++) {
+      pooled[k] = 0;
+      if (k < NPE_PC) {
+        bool real = inside && (cg_off + k < d.cout_w) && (!is_gap || k == 0);
+        npe_word_t x = real ? av[k] : (npe_word_t)0;
+      dwconv_lane:
+        for (int c = 0; c < NPE_P; c++) {
+          int l = NPE_P * k + c; // lane within the group
+          ap_int<8> w = is_gap ? (ap_int<8>)1 : (ap_int<8>)weights.range(8 * l + 7, 8 * l);
+          ap_int<9> xl = npe_lane(x, c, d.a_signed);
+          npe_acc_t sum = (first_tap ? (npe_acc_t)0 : acc[k][c]) + xl * w;
+          // max pool: the first tap starts the max; padding never wins
+          npe_acc_t m = first_tap ? (npe_acc_t)-256 : acc[k][c];
+          if (inside && xl > m)
+            m = xl;
+          npe_acc_t v = is_pool ? m : sum;
+          acc[k][c] = v;
+          pooled[k].range(8 * c + 7, 8 * c) = (ap_uint<8>)v;
+          if (k == 0)
+            sums.range(32 * c + 31, 32 * c) = v;
+          if (step && last_tap)
+            pend[k][c] = v;
+        }
       }
     }
-    if (step && last_tap) { // the group is done: it becomes the pending one
-      int n_real = d.cout_w - cg * NPE_PC;
-      pend_n = n_real > NPE_PC ? NPE_PC : n_real;
+    int n_real = d.cout_w - cg_off;
+    if (n_real > NPE_PC)
+      n_real = NPE_PC;
+    const bool group_done = step && last_tap;
+    if (group_done && is_dw) { // it becomes the pending group
+      pend_n = n_real;
       pend_k = 0;
       pend_q = q_addr;
-      pend_o = o_pixel + cg * NPE_PC;
+      pend_o = o_pixel + cg_off;
     }
+    if (group_done && is_gap)
+      V[o_pixel + cg_off] = sums;
+
+    // One write network: depthwise writes the requantized pending words,
+    // pool its finished group.
+    npe_word_t wv[NPE_NB];
+  dwconv_wsel:
+    for (int k = 0; k < NPE_NB; k++)
+      wv[k] = is_pool ? pooled[k] : result[k];
+    npe_write_o(d, S0, A, B, C, is_pool ? group_done : (is_dw && n_wr > 0),
+                is_pool ? o_pixel + cg_off : rq_addr,
+                is_pool ? n_real : n_wr, wv);
     if (!step)
       continue;
 
     // Advance, innermost first: kernel column, kernel row, channel group,
     // output pixel. Addresses only ever add.
-    w_addr++;
+    if (is_dw)
+      w_addr++;
     if (!last_kx) {
       kx++;
       a_tap += d.a_step;
@@ -152,9 +197,11 @@ dwconv_loop:
         ky = 0;
         if (cg != d.ch_g - 1) {
           cg++;
+          cg_off += grp;
           q_addr += NPE_QDG;
         } else {
           cg = 0;
+          cg_off = 0;
           q_addr = d.q_base;
           w_addr = d.w_base;
           o_pixel += d.o_step;
@@ -170,7 +217,7 @@ dwconv_loop:
             a_pixel = a_row;
           }
         }
-        a_line = a_pixel + cg * NPE_PC; // tap (0, 0) of the new group
+        a_line = a_pixel + cg_off; // tap (0, 0) of the new group
         a_tap = a_line;
       }
     }

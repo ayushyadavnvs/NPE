@@ -115,6 +115,16 @@ inline npe_dec_t npe_decode(const npe_instr_t &I) {
   d.w_base = I.w_base;
   d.q_base = I.q_base;
   d.w_stream = NPE_W_RING && I.w_stream;
+  // GAP runs on the window unit as one H x W window of weight 1, one channel
+  // word per group (npe_dwconv.h).
+  if (d.run_gap) {
+    d.kh = I.a_h;
+    d.kw = I.a_w;
+    d.out_h = d.out_w = 1;
+    d.stride_h = d.stride_w = 1;
+    d.pad_t = d.pad_l = 0;
+    d.ch_g = d.cout_w;
+  }
   return d;
 }
 

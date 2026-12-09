@@ -9,7 +9,7 @@ rationale: the "Generalization plan" section of the project analysis doc.
 | `ref/isa_ref.py` | NumPy interpreter of the instruction set; the definition every other part is checked against |
 | `compiler/lower_shufflenet.py` | Stand-in front end: lowers the old ShuffleNet `weights.bin` to generic instructions (the ONNX importer replaces it in step 3) |
 | `compiler/pack.py` | Packs a program's weights and quant constants into the engine's word memories and writes `npe_config.h` |
-| `hls/` | The HLS engine: `npe_decode.h` (instruction to datapath settings), `npe_conv.h` (dense KxK conv unit with padding), `npe_dwconv.h` (depthwise conv), `npe_pool.h` (max pool), `npe_gap.h` (global average pool into V), `npe_fc.h` (fully connected, int32 out to the OUT stream), `npe_engine.h` (dispatch) |
+| `hls/` | The HLS engine: `npe_decode.h` (instruction to datapath settings), `npe_conv.h` (dense KxK conv unit with padding), `npe_dwconv.h` (the window unit: depthwise conv, max pool, and global average pool into V), `npe_fc.h` (fully connected, int32 out to the OUT stream), `npe_engine.h` (dispatch) |
 | `tb/tb_engine.cpp`, `tests/test_engine.py` | Engine compiled with g++ vs the reference, instruction by instruction (ShuffleNet + random cases) |
 | `hls/npe_top.h/.cpp` | Top level: AXI-Lite control, program/weight loading and image input over AXI-Stream, int32 results out over AXI-Stream |
 | `compiler/build.py` | Writes `npe_config.h` and `load.bin` (the host's load stream) for a model |

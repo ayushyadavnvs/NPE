@@ -196,3 +196,16 @@ The clock estimate was 4.03 ns.
   - MNV2 1.0@128 streamed with a 30%-starved weight stream: 2/2.
   - MNV2 x0.5 4/2/8/1/1: 2/2.
 - csynth results will be added when they come back.
+
+### R4a. One window unit for depthwise, max pool and GAP
+- **HLS:**
+  - `npe_pool.h` and `npe_gap.h` are removed. Their instructions now run on the depthwise loop (`npe_dwconv.h`), which becomes the "window unit". It has one buffer read network, one write network and one address generator, shared by the three ops.
+  - **Max pool:** the same loop, but each lane keeps a maximum instead of a sum of products. Padding taps are skipped. The PC words of a group are written in its last tap cycle without requant, through the same write network: the write port is muxed between the pending depthwise requant and the pool result.
+  - **GAP:** the decoder (`npe_decode.h`) turns it into one a_h x a_w window with weight 1 and one channel word per group. The int32 sums go to V in the last tap cycle. It still processes one input word per cycle, as before.
+  - Only depthwise runs the requant drain cycles. Pool and GAP also take in weight-stream beats now, which gives the fetcher more time.
+- **Compiler:** none. `cycles.py` uses the window unit's pipeline depth for pool and GAP.
+- **Why:** each unit had its own copy of the 4-buffer x NB-bank read and write rotators and its own address counters. Before this change, pool alone was about 10k LUT at PC 8.
+- **Verified:**
+  - CPU bit-exact for ShuffleNet, MobileNetV2 and random layers (pool and GAP of random shapes are included), at 1/1/1/1/1, 4/1/8/1/1, 4/2/8/1/1, 2/1/8/2/2 and 4/1/8/3/3.
+  - Top-level C sim: ShuffleNet streamed 20/20, MNV2 x0.5 4/2/8 2/2, and MNV2 1.0@128 streamed with a 30%-starved stream 2/2.
+  - csynth numbers will be added when they come back.

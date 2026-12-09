@@ -16,7 +16,7 @@
 //   NPE_PO  output words per cycle in the dense conv unit
 //   NPE_PI  input words per cycle in the dense conv unit
 //           -> P * P * PO * PI multipliers
-//   NPE_PC  channel words per cycle in the depthwise and max-pool units
+//   NPE_PC  channel words per cycle in the window unit (depthwise, max pool)
 //           -> P * PC multipliers (depthwise)
 //   NPE_RQ  depthwise output words requantized per cycle (<= PC; the
 //           requant multipliers are shared over a group's taps)
