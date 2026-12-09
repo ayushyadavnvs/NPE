@@ -101,6 +101,8 @@ def plan(cfg, board="kv260", no_uram=False):
                 best = (key, dict(zip(names, combo)), (u, br, lut))
         if best is not None:
             break
+    if best is None:
+        raise ValueError(f"the memories do not fit {board}")
     return best[1], best[2]
 
 

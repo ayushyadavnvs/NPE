@@ -7,6 +7,8 @@
   mobilenetv2      MobileNetV2 1.0, ImageNet (ONNX model zoo, float), npe PTQ
   resnet8          ResNet-8, CIFAR-10 (MLPerf Tiny reference, TFLite int8)
   dscnn            DS-CNN, keyword spotting (MLPerf Tiny reference, TFLite int8)
+  yolov8n          YOLOv8n detector, COCO (Ultralytics weights), 192 x 192, raw
+                   heads out (decode + NMS on the host: npe/frontend/yolo.py)
 
 Downloads go to npe/build/models/ (not in git). PTQ calibrates on the old
 board_test images (64 of them; the golden images are kept for checks).
@@ -23,6 +25,7 @@ from npe.compiler.lower_shufflenet import OLD, ROOT
 DIR = os.path.join(ROOT, "npe", "build", "models")
 ZOO = "https://media.githubusercontent.com/media/onnx/models/main/validated/vision/classification"
 TINY = "https://raw.githubusercontent.com/mlcommons/tiny/master/benchmark/training"
+YOLO = "https://github.com/ultralytics/assets/releases/download/v8.3.0"
 MODELS = {
     "shufflenet_x0.5": dict(kind="golden"),
     "shufflenet_x1.0": dict(kind="float", url=f"{ZOO}/shufflenet/model/shufflenet-v2-12.onnx"),
@@ -32,6 +35,8 @@ MODELS = {
     "ad": dict(kind="tflite", url=f"{TINY}/anomaly_detection/trained_models/ad01_int8.tflite"),
     "fomo": dict(kind="fomo", url=f"{ZOO}/mobilenet/model/mobilenetv2-12.onnx", img=96, classes=3),
     "vww": dict(kind="tflite", url=f"{TINY}/visual_wake_words/trained_models/vww_96_int8.tflite"),
+    # YOLOv8n, COCO (Ultralytics release weights); export needs torch + ultralytics
+    "yolov8n": dict(kind="yolo", url=f"{YOLO}/yolov8n.pt", img=192),
 }
 MEAN = np.array([0.485, 0.456, 0.406])
 STD = np.array([0.229, 0.224, 0.225])
@@ -66,6 +71,12 @@ def prepare(name):
         f = os.path.join(DIR, "src", "fomo_float.onnx")
         onnx.save(fomo.build(fetch(name), MODELS[name]["img"], MODELS[name]["classes"]), f)
         ptq.run(f, out, os.path.join(OLD, "data", "board_test"), 64, MEAN, STD)
+    elif kind == "yolo":     # input / 255, no mean: zero point 0
+        from npe.frontend import ptq, yolo
+        f = os.path.join(DIR, "src", f"{name}_{MODELS[name]['img']}_float.onnx")
+        if not os.path.exists(f):
+            yolo.export(fetch(name), f, MODELS[name]["img"])
+        ptq.run(f, out, os.path.join(OLD, "data", "board_test"), 64, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
     else:
         from npe.frontend.tflite2onnx import convert
         onnx.save(convert(fetch(name)), out)

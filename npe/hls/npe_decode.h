@@ -63,7 +63,8 @@ struct npe_dec_t {
 };
 
 // Channel counts and offsets are multiples of P (checked by the packer), so
-// dividing by P is exact.
+// dividing by P is exact. Tensor bases (a_base, b_base, o_base) are already
+// word addresses in the engine's program (pack.py).
 inline npe_dec_t npe_decode(const npe_instr_t &I) {
 #pragma HLS INLINE
   npe_dec_t d;
@@ -101,7 +102,7 @@ inline npe_dec_t npe_decode(const npe_instr_t &I) {
   int o_pix = I.o_pix ? I.o_pix : out_c;
   int b_pix = I.b_pix ? I.b_pix : I.o_c;
   d.a_buf = I.a_buf;
-  d.a_first = from_in ? 0 : (I.a_base + I.a_off) / NPE_P;
+  d.a_first = from_in ? 0 : I.a_base + I.a_off / NPE_P;
   d.a_step = from_in ? 1 : a_pix / NPE_P;
   d.a_h = I.a_h;
   d.a_w = I.a_w;
@@ -122,10 +123,10 @@ inline npe_dec_t npe_decode(const npe_instr_t &I) {
   d.w_per_out = d.kh * d.kw_c * d.cin_g;
   d.a_signed = I.a_signed;
   d.b_buf = I.b_buf;
-  d.b_first = (I.b_base + I.b_off) / NPE_P;
+  d.b_first = I.b_base + I.b_off / NPE_P;
   d.b_step = b_pix / NPE_P;
   d.o_buf = I.o_buf;
-  d.o_first = (I.o_base + I.o_off) / NPE_P;
+  d.o_first = I.o_base + I.o_off / NPE_P;
   d.o_step = o_pix / NPE_P;
 
   // Output range of the type, then ReLU raises the lower bound to 0.

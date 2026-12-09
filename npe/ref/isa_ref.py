@@ -80,10 +80,7 @@ class Machine:
         lo, hi = self._clamp(I)
         if I.act == isa.ACT_LUT:   # int8 pre-activation, table, then the residual
             pre = _requant(acc, P["M"], P["S"], -128, 127)
-            lut = np.asarray(P["lut"], np.int64) & 0xFF
-            if I.o_signed:
-                lut = np.where(lut > 127, lut - 256, lut)
-            y = lut[pre + 128]
+            y = np.asarray(P["lut"], np.int64)[pre + 128]
             if I.epi == isa.EPI_ADD:
                 b = self.read(I.b_buf, I.b_base, I.o_h, I.o_w, I.o_c, I.b_pix, I.b_off)
                 y = y + ((b * P["Mb"] + (np.int64(1) << (P["S"] - 1))) >> P["S"])
@@ -138,10 +135,14 @@ class Machine:
         return r
 
     def run(self, prog, inp, trace=None):
+        """Returns the last result, or with several results to OUT (detection
+        heads) all of them flat, in program order: what the OUT stream carries."""
         self.write(isa.BUF_IN, 0, inp.astype(np.int64), 0, 0)
-        last = None
+        last, outs = None, []
         for n, I in enumerate(prog):
             last = self.step(I)
+            if I.o_buf == isa.BUF_OUT:
+                outs.append(last.reshape(-1))
             if trace is not None:
                 trace.append(last)
-        return last
+        return np.concatenate(outs) if len(outs) > 1 else last

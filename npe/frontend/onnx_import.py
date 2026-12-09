@@ -143,6 +143,9 @@ class Layer:
     parts: list = None          # concat parts
     epi: int = isa.EPI_NONE
     ib: object = None           # INTERLEAVE: B operand view
+    lut_fn: object = None       # act LUT: float activation function
+    pre: tuple = None           # act LUT: (scale, signed) of the pre-activation
+    mid: tuple = None           # act LUT + ADD: (scale, signed) the activation is quantized to
     t: int = -1                 # instruction index
 
 
@@ -175,6 +178,16 @@ class Pending:
     """A float value not yet requantized: conv accumulator (+ add, + act)."""
     def __init__(self, layer):
         self.layer = layer
+
+
+class SigOf:
+    """Sigmoid of a quantized tensor, not yet multiplied (SiLU = x * sigmoid(x))."""
+    def __init__(self, t):
+        self.t = t
+
+
+def silu(x):
+    return x / (1.0 + np.exp(-x))
 
 
 class GapVal:
@@ -289,16 +302,17 @@ class Importer:
                 raise Unsupported(f"node {n.name or n.output[0]}: op {op} not supported")
             fn(n)
         outs = [o.name for o in g.output]
-        if self.out_layer is None:          # a feature-map output: op OUT
-            if len(outs) != 1:
-                raise Unsupported("several graph outputs")
-            v = self.val.get(outs[0])
-            if not isinstance(v, T) or v.bits != 8:
-                raise Unsupported("the graph must end in a fully connected layer or a "
-                                  "quantized feature map")
-            L = Layer("out", "output", x=v)
-            self.layers.append(L)
-            self.out_layer = L
+        if self.out_layer is None:          # feature-map outputs: one op OUT each, in order
+            for nm in outs:
+                v = self.val.get(nm)
+                if not isinstance(v, T) or v.bits != 8:
+                    raise Unsupported(f"output {nm}: the graph must end in a fully connected "
+                                      "layer or quantized feature maps")
+                L = Layer("out", nm, x=v)
+                self.layers.append(L)
+                self.out_layer = L
+        elif len(outs) != 1:
+            raise Unsupported("several graph outputs after a fully connected layer")
         self.fold_vector_input()
         live = {L.out.name for L in self.layers if L.out is not None}
         self.notes += [f"{k}: {v}" for k, v in self.widened.items() if k in live]
@@ -489,13 +503,15 @@ class Importer:
             self.val[n.output[0]] = va
             return
         # residual: fuse into the conv producing one side
+        # (act LUT: the residual joins after the activation, as in x + act(conv(x)))
         def fusable(v):
             if isinstance(v, Pending):
                 L = v.layer
-                return L if L.kind == "conv" and L.add is None and L.act == isa.ACT_NONE else None
+                return L if L.kind == "conv" and L.add is None and \
+                    L.act in (isa.ACT_NONE, isa.ACT_LUT) else None
             if isinstance(v, T) and v.root is None and v.producer is not None:
                 L = v.producer
-                if (L.kind == "conv" and L.add is None and L.act == isa.ACT_NONE
+                if (L.kind == "conv" and L.add is None and L.act in (isa.ACT_NONE, isa.ACT_LUT)
                         and L.epi == isa.EPI_NONE and len(self.users.get(self._qname(v), [])) == 1
                         and self._consumers_of(v) == 1):
                     return L
@@ -508,6 +524,8 @@ class Importer:
         L, other = max(cand, key=lambda c: self.layers.index(c[0]) if c[0] in self.layers else 1 << 30)
         if L in self.layers:
             self.layers.remove(L)      # re-added when the sum is requantized
+            if L.act == isa.ACT_LUT and L.out is not None:   # the activation was quantized
+                L.mid = (L.out.scale, L.out.signed)          # before the add: so is the table
             L.out = None
         L.add = other
         self.val[n.output[0]] = Pending(L)
@@ -527,7 +545,7 @@ class Importer:
 
     def op_Relu(self, n):
         v = self.get(n.input[0])
-        if not isinstance(v, Pending):
+        if not isinstance(v, Pending) or v.layer.act == isa.ACT_LUT:
             raise Unsupported(f"{n.name}: Relu must follow a conv or add")
         v.layer.act = isa.ACT_RELU
         self.val[n.output[0]] = v
@@ -541,11 +559,74 @@ class Importer:
             lo = float(np.asarray(self.const[n.input[1]]).reshape(-1)[0])
         if len(n.input) > 2 and n.input[2]:
             hi = float(np.asarray(self.const[n.input[2]]).reshape(-1)[0])
-        if not isinstance(v, Pending) or lo is None or lo != 0.0:
+        if not isinstance(v, Pending) or lo is None or lo != 0.0 or v.layer.act == isa.ACT_LUT:
             raise Unsupported(f"{n.name}: Clip must be [0, max] after a conv or add")
         v.layer.act = isa.ACT_RELU6 if hi is not None else isa.ACT_RELU
         v.layer.act_hi = hi
         self.val[n.output[0]] = v
+
+    # activation tables ----------------------------------------------------
+    def _lut_act(self, t, fn, out, n_uses):
+        """An activation of quantized tensor t, made by a conv that nothing
+        else reads: folded into that conv as act LUT, with t's quantization
+        as the int8 pre-activation."""
+        L = t.producer
+        if not (isinstance(t, T) and t.root is None and L is not None and L.kind == "conv"
+                and L.act == isa.ACT_NONE and L.add is None and L.epi == isa.EPI_NONE
+                and self._consumers_of(t) == n_uses):
+            raise Unsupported(f"{out}: an activation table needs a conv output used only "
+                              "by the activation")
+        if L in self.layers:
+            self.layers.remove(L)      # re-added when the activation is quantized
+        # pre-activation: signed int8 (an unsigned tensor is widened)
+        L.pre = (t.scale, True) if t.signed else (t.scale * 255.0 / 127.0, True)
+        L.act, L.lut_fn, L.out = isa.ACT_LUT, fn, None
+        self.val[out] = Pending(L)
+
+    def op_Sigmoid(self, n):
+        v = self.get(n.input[0])
+        if not isinstance(v, T):
+            raise Unsupported(f"{n.name}: Sigmoid of {type(v).__name__}")
+        self.val[n.output[0]] = SigOf(v)
+
+    def op_Mul(self, n):
+        va, vb = (self.val.get(i) for i in n.input)
+        if isinstance(va, SigOf):
+            va, vb = vb, va
+        if isinstance(vb, SigOf) and vb.t is va:          # SiLU: x * sigmoid(x)
+            self._lut_act(va, silu, n.output[0], 2)
+            return
+        raise Unsupported(f"{n.name}: Mul that is not x * sigmoid(x)")
+
+    def op_LeakyRelu(self, n):
+        alpha = self.attrs(n).get("alpha", 0.01)
+        self._lut_act(self.qt(n.input[0]), lambda x: np.where(x >= 0, x, alpha * x),
+                      n.output[0], 1)
+
+    def op_HardSigmoid(self, n):
+        a = self.attrs(n)
+        al, be = a.get("alpha", 0.2), a.get("beta", 0.5)
+        self._lut_act(self.qt(n.input[0]), lambda x: np.clip(al * x + be, 0, 1), n.output[0], 1)
+
+    def op_HardSwish(self, n):
+        self._lut_act(self.qt(n.input[0]), lambda x: x * np.clip(x / 6 + 0.5, 0, 1), n.output[0], 1)
+
+    def op_Resize(self, n):
+        x = self.qt(n.input[0])
+        a = self.attrs(n)
+        mode = a.get("mode", b"nearest")
+        mode = mode.decode() if isinstance(mode, bytes) else mode
+        h, w, c = self.hwc(n.output[0])
+        if mode != "nearest" or (h, w, c) != (2 * x.h, 2 * x.w, x.c):
+            raise Unsupported(f"{n.name}: Resize other than 2x nearest ({mode}, {h}x{w})")
+        L = Layer("up", n.name or n.output[0], x=x)
+        t = T(n.output[0], c, h, w, x.scale, x.signed, producer=L)
+        L.out = t
+        self.layers.append(L)
+        self.val[n.output[0]] = t
+
+    def op_Upsample(self, n):
+        self.op_Resize(n)
 
     def op_MaxPool(self, n):
         x = self.qt(n.input[0])
@@ -723,7 +804,54 @@ class Lowering:
                 self.window(t, need)
         return t
 
+    def _concat_parts(self, parts, name, new):
+        """Parts a concat can own (it stores them in place in its output):
+        tensors straight from a conv / pool / upsample that no other concat
+        owns. Views that together are a whole such tensor, in order (a split
+        undone, as in C2f), become that tensor. Any other part gets a copy
+        (a 1x1 max pool) into the concat."""
+        def ownable(t):
+            return (t.root is None and t.producer is not None and t.bits == 8
+                    and t.producer.kind in ("conv", "dw", "pool", "up")
+                    and getattr(t, "owner", None) is None)
+        out, k = [], 0
+        while k < len(parts):
+            p = parts[k]
+            if p.root is not None:      # views of one root, covering it in order?
+                r, j, idx = p.root, k, []
+                while j < len(parts) and parts[j].root is r:
+                    idx += list(parts[j].idx)
+                    j += 1
+                if idx == list(range(r.c)) and ownable(r):
+                    r.owner = name
+                    out.append(r)
+                    k = j
+                    continue
+            if ownable(p):
+                p.owner = name
+                out.append(p)
+            else:                        # copy it into the concat
+                L = Layer("pool", f"{name}.copy{k}", x=p,
+                          attrs=dict(kh=1, kw=1, sh=1, sw=1, pad_t=0, pad_l=0, pad_b=0, pad_r=0))
+                t = T(L.name, p.c, p.h, p.w, p.scale, p.signed, producer=L)
+                L.out = t
+                t.owner = name
+                new.append(L)
+                out.append(t)
+            k += 1
+        return out
+
     def run(self):
+        # concat parts it cannot own get a copy, just before the concat
+        # (ishuffle concats keep theirs: the INTERLEAVE epilogue reads them)
+        layers = []
+        for L in self.layers:
+            if L.kind == "concat":
+                new = []
+                L.parts = self._concat_parts(L.parts, L.name, new)
+                layers += new
+            layers.append(L)
+        self.layers = self.imp.layers = layers
         L_all = self.layers
         inp = self.imp.inp
         inp.width, inp.perm = inp.c, np.arange(inp.c)
@@ -767,7 +895,7 @@ class Lowering:
                 a = self.fmt(L.add, o.width)
                 if not np.array_equal(a.perm, o.perm):
                     raise Unsupported(f"{L.name}: residual operand has a different channel order")
-        elif L.kind in ("dw", "pool", "gap"):
+        elif L.kind in ("dw", "pool", "gap", "up"):
             x = self.fmt(L.x)
             o.width, o.perm = x.width, x.perm.copy()
         elif L.kind == "out":
@@ -803,8 +931,8 @@ class Lowering:
             self.readers.setdefault(p1.base_root(), []).append(C2)
 
     def _own_part(self, L, p):
-        if p.root is not None or p.producer is None or p.producer.kind not in ("conv", "dw", "pool") \
-                or self.readers.get(p):
+        if p.root is not None or p.producer is None or \
+                p.producer.kind not in ("conv", "dw", "pool", "up"):
             raise Unsupported(f"{L.name}: concat input {p.name} must come straight from a "
                               "conv / pool used only by the concat")
 
@@ -949,7 +1077,11 @@ class Lowering:
         if L.kind == "out":
             I.op, I.o_buf, I.o_h, I.o_w, I.o_c = isa.OP_OUT, isa.BUF_OUT, x.h, x.w, x.c
             I.o_signed, I.o_bits = 1, 32
-            self.out_scale = np.float64(x.scale)
+            # several heads: one scale per result
+            heads = getattr(self, "out_heads", [])
+            heads.append(np.full(x.h * x.w * x.c, x.scale))
+            self.out_heads = heads
+            self.out_scale = np.float64(x.scale) if len(heads) == 1 else np.concatenate(heads)
             self.prog.append(I)
             self.names.append(L.name)
             return
@@ -965,6 +1097,8 @@ class Lowering:
             setattr(I, k, v)
         if L.kind == "pool":
             I.op, I.o_c = isa.OP_POOL_MAX, x.width
+        elif L.kind == "up":
+            I.op, I.o_c, I.sh, I.sw, I.kh, I.kw = isa.OP_UPSAMPLE, x.width, 2, 2, 1, 1
         elif L.kind == "gap":
             I.op, I.o_c, I.o_h, I.o_w = isa.OP_GAP, x.width, 1, 1
         else:
@@ -1008,8 +1142,18 @@ class Lowering:
                 w = np.zeros((ow, x.width, kh, kw), np.int64)
                 w[np.ix_(operm, x.perm)] = wq
             I.o_c = ow
-            m = acc_scale / o.scale
+            m = acc_scale / (L.pre[0] if L.act == isa.ACT_LUT else o.scale)
             par = dict(w=w)
+            if L.act == isa.ACT_LUT:    # table: int8 pre-activation -> output byte
+                q = np.arange(-128, 128)
+                lo, hi = (-128, 127) if o.signed else (0, 255)
+                y = L.lut_fn(q * L.pre[0])
+                if L.mid is not None:   # the model quantizes the activation before the add
+                    ms, msg = L.mid
+                    y = np.clip(np.round(y / ms), -128 if msg else 0, 127 if msg else 255) * ms
+                if L.add is not None:   # the residual may pull a value back into range
+                    lo, hi = -2 ** 15, 2 ** 15 - 1
+                par["lut"] = np.clip(np.round(y / o.scale), lo, hi).astype(np.int64)
             full = lambda a, fill: self._scatter(a, operm, ow, fill)   # noqa: E731
             if L.add is not None:
                 I.epi = isa.EPI_ADD
@@ -1020,6 +1164,9 @@ class Lowering:
                 par.update(M=full(np.array([t[0] for t in trip]), 0),
                            Mb=full(np.array([t[1] for t in trip]), 0),
                            S=full(np.array([t[2] for t in trip]), 1))
+            elif L.act == isa.ACT_LUT:
+                MS = [multiplier(float(v)) for v in m]
+                par.update(M=full(np.array([a for a, _ in MS]), 0), S=full(np.array([b for _, b in MS]), 1))
             else:
                 M, S = self.requant(L, m, L.name)
                 par.update(M=full(M, 0), S=full(S, 1))

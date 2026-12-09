@@ -257,3 +257,31 @@ LUT, BRAM_18K and URAM give the board share in brackets.
 - **Why:** SiLU / LeakyReLU and the neck upsample are what YOLOv3/4/5/7/8-tiny/n need beyond the existing ops.
 - **Verified:** `test_engine` bit-exact (ShuffleNet 59, MNV2 54, random 120 incl. LUT convs with and without ADD and upsample) at 1/1/1/1/1, 4/1/8/1/1, 4/2/8/1/1, 2/1/8/2/2, 4/1/8/3/3. Mutating the table index or the upsample column step makes the random suite fail (checked).
 - **Resources (estimate, not synthesized):** builds without LUT or upsample are unchanged (compiled out). With LUT: RQC * P LUTRAM copies of 256 x 8 (about 32 LUTs each, ~260 LUTs at RQC 1) plus one int8 requant clamp and a 12-bit add per lane.
+
+### Y2. YOLOv8n end to end: importer, int16 tables, word-addressed bases, results out concurrently
+- **ISA / reference:** act LUT tables hold 256 **int16** values (were bytes) in the output's scale, so with the ADD epilogue an activation value past the output range can still be brought back by the residual before the final clamp. `Machine.run` returns all OUT results in program order when there are several heads.
+- **HLS:**
+  - `npe_conv.h`: table copies are 256 x 16 (LUTRAM), loaded 16 bits per cycle from the Q words; sum is 18 bits before the clamp.
+  - `npe_decode.h`: tensor bases (`a_base`, `b_base`, `o_base`) in the engine's program are now **word** addresses. The 16-bit fields used to be element addresses, which capped a buffer at 64 KB; YOLOv8n needs 152 KB in S0.
+  - `npe_top.cpp`: a run is now `npe_exec` (image in + program) and `npe_send` (results out with TLAST) in a DATAFLOW region with a 64-deep FIFO. Before, all results waited in a FIFO `NPE_OUT_MAX` deep until the program ended: for YOLOv8n's heads that would be 108,864 int32 (~97 BRAM36).
+- **Compiler:**
+  - `pack.py` divides the bases by P in the hardware program and packs int16 tables. `memplan.py` raises ValueError when nothing fits.
+  - `onnx_import.py`: SiLU (`x * sigmoid(x)`), LeakyReLU, HardSigmoid, HardSwish folded into the producing conv as act LUT; `x + act(conv)` (YOLO bottleneck) as LUT + ADD, with the table reproducing the model's own quantization of the activation; Resize 2x nearest as UPSAMPLE; concat parts can now be read by other layers, views that together form a whole tensor (C2f split) are stored once, and anything else gets a 1x1-pool copy; several graph outputs become several OUT instructions.
+  - `ptq.py`: the pre-activation is quantized (table index), `sigmoid` inside SiLU is not; Resize shares its input's scale.
+  - `frontend/yolo.py`: export of Ultralytics weights to ONNX with the 6 raw head maps (box DFL logits, class logits per stride), and the host side: DFL, anchor decode, sigmoid, NMS in NumPy. `models.py`: `yolov8n` (192 x 192, COCO weights).
+- **Why:** first YOLO on the engine. Everything after the head convs is cheap and stays on the ARM.
+- **Verified:**
+  - YOLOv8n @192: 77 instructions (63 conv, 6 pool, 2 upsample, 6 OUT). Every instruction within 1 LSB of ONNX Runtime on its own inputs.
+  - HLS top level C sim, weights streamed from DRAM: 2/2 images bit-exact vs the reference.
+  - Detections (`tests/test_yolo.py`) vs the float model: bus.jpg 6/6 boxes matched (mean IoU 0.90), zidane.jpg 2/3 (the miss is a 0.34-score tie). Calibration used the 64 bird/drone board images, not COCO.
+  - Regression: `test_engine` bit-exact at 1/1/1/1/1 and 4/2/8/3/3; `test_top` ShuffleNet golden (also streamed) and MNV2; ShuffleNet golden via ONNX 104/104; FOMO and ShuffleNet through the top level.
+- **Estimates (cycle model + memplan, KV260 @200 MHz, all dense weights streamed, not synthesized):**
+
+| Knobs | fps @192 | URAM | BRAM36 | LUTRAM LUTs |
+|---|---|---|---|---|
+| 1/1/1 | 31 | 24 | 53 | 0.8k |
+| 2/1/4 | 60 | 35 | 83 | 3.4k |
+| 4/1/8 | 103 | 44 | 95 | 28k |
+| 4/2/8 | 178 | 44 | 114 | 29k |
+
+  Weight traffic is 3.1 MB per frame (~320 MB/s at 103 fps). The 4/x/8 builds put a lot in LUTRAM; the plan will need checking against csynth.

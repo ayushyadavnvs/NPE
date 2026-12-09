@@ -72,10 +72,16 @@ def compare(name, n):
         fs_in, fz_in = ind["quantization"]
     xs = models.inputs(name, n, p)
     agree = agree_t = 0
-    err, score, cells = [], [], []
+    err, score, cells, heads = [], [], [], []
     for x in xs:
         e = Machine(p.params, p.peak).run(p.prog, x).reshape(-1) * p.out_scale
-        o = sess.run(None, {sess.get_inputs()[0].name: ort_input(p, x)})[0]
+        outs = sess.run(None, {sess.get_inputs()[0].name: ort_input(p, x)})
+        o = outs[0]
+        if len(outs) > 1:   # several heads: each NCHW -> HWC, in output order
+            o = np.concatenate([v[0].transpose(1, 2, 0).reshape(-1) for v in outs])
+            err.append(np.abs(e - o).max() / max(np.abs(o).max(), 1e-9))
+            heads.append(np.abs(e - o).mean() / max(np.abs(o).mean(), 1e-9))
+            continue
         if o.ndim == 4:     # feature-map output: NCHW -> the engine's HWC
             o = o[0].transpose(1, 2, 0)
             k = o.shape[-1]
@@ -95,6 +101,9 @@ def compare(name, n):
     extra = f", top-1 same as TFLite {agree_t}/{len(xs)}" if tfl is not None else ""
     print(f"{name:16s} {len(p.prog):3d} instructions: top-1 same as ONNX Runtime {agree}/{len(xs)}"
           f"{extra}; logit error vs ONNX Runtime median {np.median(err):.1%} max {np.max(err):.1%}")
+    if heads:
+        print(f"{'':16s} {len(outs)} heads: mean |error| / mean |ONNX Runtime| = "
+              f"{np.mean(heads):.2%}")
     if cells:
         print(f"{'':16s} per-cell class (argmax over channels) same as ONNX Runtime: "
               f"{np.mean(cells):.2%} of cells")
@@ -176,6 +185,8 @@ def layerwise(name, n):
             ref = eng(L.out, val[L.out.onnx_q[0]][0].transpose(1, 2, 0))
             d = np.abs(got - ref)
             worst = max(worst, int(d.max()))
+            if os.environ.get("NPE_DEBUG") and d.max() > 1:
+                print("   ", L.name, "act", I.act, "epi", I.epi, "max", int(d.max()), "n>1", int((d > 1).sum()), "of", d.size)
             diff += int((d > 1).sum())
             total += d.size
     print(f"{name:16s} per instruction on ONNX Runtime's inputs: max difference {worst} LSB, "
@@ -197,7 +208,7 @@ def hw(name, n):
         dirs.append(out)
     from npe.compiler import memplan
     fits = None
-    for board, stream in (("kv260", "none"), ("kv260", "auto"), ("zcu104", "none")):
+    for board, stream in (("kv260", "none"), ("kv260", "all"), ("zcu104", "none")):
         try:
             build(p.prog, p.params, p.peak, d, board=board, stream=stream)
             fits = board + (" with weights streamed from DRAM" if stream != "none" else "")
@@ -220,7 +231,7 @@ def hw(name, n):
                            f"{NPE}/hls/npe_wfetch.cpp"])
     r = subprocess.run([exe, os.path.join(d, "load.bin"), lst], capture_output=True, text=True)
     last = (r.stdout.strip() or r.stderr.strip()).splitlines()[-1:]
-    fit = f"fits {fits} on chip" if fits else "does not fit on chip yet (weights need DRAM streaming)"
+    fit = (f"fits {fits}" + ("" if "DRAM" in fits else " on chip")) if fits else "does not fit on chip yet (weights need DRAM streaming)"
     print(f"{name:16s} HLS top level vs reference: {'PASS' if r.returncode == 0 else 'FAIL'} {last}; {fit}")
     return r.returncode != 0
 

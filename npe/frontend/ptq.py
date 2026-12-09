@@ -15,8 +15,11 @@ What it does, in the engine's terms:
     Clip, max pool or concat of those), int8 otherwise. Scale from the
     calibration range (a high percentile, so rare outliers clip).
   * Tensors that the engine joins without requantizing share one scale:
-    concat inputs and output, max pool in and out, and everything a split /
-    reshape / transpose only rearranges.
+    concat inputs and output, max pool and upsample in and out, and
+    everything a split / reshape / transpose only rearranges.
+  * Activations the engine runs as a table (SiLU = x * sigmoid(x),
+    LeakyReLU, ...): the conv output before it is quantized (int8, the
+    table's index) and so is the activation's output; sigmoid(x) alone is not.
 Calibration images: input.bin files (H x W x 3 uint8) under DIR, or .npy.
 """
 import argparse
@@ -27,7 +30,7 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 LAYOUT = {"Split", "Slice", "Reshape", "Transpose", "Flatten", "Squeeze", "Unsqueeze", "Identity"}
-SAME_SCALE = {"MaxPool", "Concat"}
+SAME_SCALE = {"MaxPool", "Concat", "Resize"}
 ACT = {"Relu", "Clip"}
 
 
@@ -188,6 +191,9 @@ def quantize(model, inp, ranges, mins, zp):
             return False
         if n.op_type == "Conv" and len(us) == 1 and us[0].op_type == "Add":
             return False      # the engine adds the accumulator (ADD epilogue)
+        if n.op_type == "Sigmoid" and len(us) == 1 and us[0].op_type == "Mul" \
+                and n.input[0] in us[0].input:
+            return False      # SiLU: x * sigmoid(x) is one activation table
         return True
 
     qp = [o for n in g.node for o in n.output if is_qpoint(o)]
@@ -196,7 +202,8 @@ def quantize(model, inp, ranges, mins, zp):
         r = find(t)
         grp_max[r] = max(grp_max.get(r, 0.0), ranges[t])
         n = prod[t]
-        nonneg = n.op_type in ACT or (n.op_type in ("MaxPool", "Concat", "GlobalAveragePool", "ReduceMean")
+        nonneg = n.op_type in ACT or (n.op_type in ("MaxPool", "Concat", "Resize", "GlobalAveragePool",
+                                                    "ReduceMean")
                                       and mins[t] >= 0)
         grp_neg[r] = grp_neg.get(r, False) or not nonneg
     scale = {}

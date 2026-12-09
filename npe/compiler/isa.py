@@ -38,14 +38,16 @@ Semantics (the NumPy reference in npe/ref/isa_ref.py is the definition):
   act RELU6    clamp to [0, act_max]; act_max is 6.0 in the output's
                quantized scale.
   act LUT      any activation (SiLU, LeakyReLU, sigmoid, h-swish, ...) as a
-               256-entry table, per layer (params "lut"): the accumulator is
-               requantized to a signed int8 pre-activation
+               256-entry int16 table, per layer (params "lut"): the
+               accumulator is requantized to a signed int8 pre-activation
                  pre = clamp((acc * M + 2^(S-1)) >> S, -128, 127)
-               and out = lut[pre + 128] (a byte: int8 if o_signed, else
-               uint8), already in the output's scale. With the ADD epilogue
-               the residual joins after the activation:
+               and out = clamp(lut[pre + 128]), the table being in the
+               output's scale. With the ADD epilogue the residual joins after
+               the activation, before the clamp:
                  out = clamp(lut[pre + 128] + ((b * Mb + 2^(S-1)) >> S))
-               (the YOLO bottleneck x + act(conv(x))). Dense conv only.
+               (the YOLO bottleneck x + act(conv(x)); int16 entries so an
+               activation value past the output range can still be pulled
+               back in by the residual). Dense conv only.
 
   Precision: a_in_bits / w_bits / a_out_bits in {4, 8}; 32 for an int32
   tensor (GAP output, raw logits). Requant clamps to the out range:

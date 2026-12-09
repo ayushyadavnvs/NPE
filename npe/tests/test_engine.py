@@ -181,7 +181,7 @@ def random_suite(seed, count=80):
                    bias=rng.integers(-2 ** 15, 2 ** 15, cout),
                    M=rng.integers(1, 2 ** 31, cout),
                    S=rng.integers(36, 45, cout) if dw else rng.integers(34, 46, cout),
-                   pad=rng.integers(0, 256, cin), lut=rng.integers(0, 256, 256))
+                   pad=rng.integers(0, 256, cin), lut=rng.integers(-400, 400, 256))
         if epi == isa.EPI_ADD:   # Mb inside int32 needs S <= 30
             par.update(M=rng.integers(2 ** 14, 2 ** 18, cout), S=rng.integers(27, 31, cout),
                        Mb=rng.integers(-2 ** 28, 2 ** 28, cout))

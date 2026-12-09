@@ -21,9 +21,9 @@ requantized per cycle).
      PO*og + RQC*i + j (zero past PO): P int32 biases, P int32 multipliers M,
      P uint8 shifts S and, only in builds whose program uses the ADD
      epilogue, P int32 residual multipliers Mb (zero for layers without ADD).
-     A layer with act LUT has its 256-byte activation table after its Q
-     words, at q_base + cout_g * QG, byte k = lut[k], zero-padded to whole
-     Q words.
+     A layer with act LUT has its activation table after its Q words, at
+     q_base + cout_g * QG: 256 little-endian int16, entry k = lut[k],
+     zero-padded to whole Q words.
   WD depthwise weights. One word = one kernel tap of PC channel words:
      word w_base + cg * kh * kw + ky * kw + kx holds weight[P*(PC*cg+k) + c]
      of tap (ky, kx) in byte P * k + c.
@@ -243,6 +243,14 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
         else:
             hw.append(pack_conv(I, p, mem, add, po, pi, ppw, rqc))
 
+    # Tensor bases in the engine's program are word addresses (the reference
+    # program's are element addresses): 16-bit fields then reach 512 KB.
+    for n, I in enumerate(hw):
+        if n not in skipped:
+            assert all(b % P == 0 for b in (I.a_base, I.b_base, I.o_base)), I
+            hw[n] = dataclasses.replace(I, a_base=I.a_base // P, b_base=I.b_base // P,
+                                        o_base=I.o_base // P)
+
     def buf_words(elems):   # NB banks, plus NB words of slack for vector reads
         return cdiv(cdiv(elems, P) + nb, nb) * nb
 
@@ -335,10 +343,11 @@ def pack_conv(I, p, mem, add, po, pi, ppw=1, rqc=None):
             mem["Q"].append(b"".join(quant_block(p, range(P * (po * og + j), P * (po * og + j + 1)), add)
                                      if j < po else quant_block({}, [], add)
                                      for j in range(j0, j0 + rqc)))
-    if I.act == isa.ACT_LUT:   # activation table: 256 bytes after the Q words
+    if I.act == isa.ACT_LUT:   # activation table: 256 int16 after the Q words
         qw = len(mem["Q"][-1])
-        lut = (np.asarray(p["lut"], np.int64) & 0xFF).astype(np.uint8).tobytes()
-        assert len(lut) == 256
+        v = np.asarray(p["lut"], np.int64)
+        assert v.shape == (256,) and v.min() >= -2 ** 15 and v.max() < 2 ** 15
+        lut = v.astype("<i2").tobytes()
         lut += bytes(-len(lut) % qw)
         mem["Q"] += [lut[k:k + qw] for k in range(0, len(lut), qw)]
     if I.pad_mode == isa.PAD_CONST:
