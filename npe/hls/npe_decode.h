@@ -6,6 +6,12 @@
 #ifndef NPE_HAS_OUT
 #define NPE_HAS_OUT 0 // no feature-map output unit unless the program has one
 #endif
+#ifndef NPE_HAS_LUT
+#define NPE_HAS_LUT 0 // no activation tables unless the program has one
+#endif
+#ifndef NPE_HAS_UP
+#define NPE_HAS_UP 0 // no 2x upsample unless the program has one
+#endif
 
 // An instruction after decoding: everything the datapath needs, in the units
 // the hardware works in (words of P channels instead of channels).
@@ -17,6 +23,10 @@ struct npe_dec_t {
   bool run_gap;      // global average pool (sum) into V
   bool run_fc;       // fully connected: V in, int32 out to OUT
   bool run_out;      // feature map of A out to OUT (op OUT)
+  bool up;           // 2x nearest upsample: a pool with a 1x1 window whose
+                     // input pixel advances every second output pixel / row
+  bool lut;          // activation table (act LUT) after the requant
+  bool o_signed;     // output bytes are int8 (the table's values)
   bool interleave;   // epilogue INTERLEAVE
   bool add;          // epilogue ADD (residual)
   bool use_b;        // the epilogue reads operand B
@@ -64,6 +74,10 @@ inline npe_dec_t npe_decode(const npe_instr_t &I) {
   d.run_gap = (I.op == NPE_OP_GAP);
   d.run_fc = (I.op == NPE_OP_CONV && I.a_buf == NPE_BUF_V && I.raw_out);
   d.run_out = NPE_HAS_OUT && (I.op == NPE_OP_OUT);
+  d.up = NPE_HAS_UP && (I.op == NPE_OP_UPSAMPLE);
+  d.run_pool = d.run_pool || d.up;
+  d.lut = NPE_HAS_LUT && (I.act == NPE_ACT_LUT);
+  d.o_signed = I.o_signed;
   d.interleave = (I.epi == NPE_EPI_INTERLEAVE);
   d.add = NPE_HAS_ADD && (I.epi == NPE_EPI_ADD);
   d.use_b = d.interleave || d.add;
@@ -96,12 +110,16 @@ inline npe_dec_t npe_decode(const npe_instr_t &I) {
   d.pad_t = I.pad_t;
   d.pad_l = I.pad_l;
   d.pad_const = (I.pad_mode == NPE_PAD_CONST);
-  d.a_row_step = I.sh * I.a_w * d.a_step;
-  d.a_col_step = I.sw * d.a_step;
+  if (d.up) { // input steps of one pixel, taken every second output pixel
+    d.stride_h = d.stride_w = 1;
+    d.kh = d.kw = 1;
+  }
+  d.a_row_step = d.stride_h * I.a_w * d.a_step;
+  d.a_col_step = d.stride_w * d.a_step;
   d.a_line_step = I.a_w * d.a_step;
-  d.kw_c = from_in ? (I.kw + NPE_IN_PPW - 1) / NPE_IN_PPW : I.kw;
+  d.kw_c = from_in ? (d.kw + NPE_IN_PPW - 1) / NPE_IN_PPW : d.kw;
   d.a_kstep = from_in ? NPE_IN_PPW : d.a_step;
-  d.w_per_out = I.kh * d.kw_c * d.cin_g;
+  d.w_per_out = d.kh * d.kw_c * d.cin_g;
   d.a_signed = I.a_signed;
   d.b_buf = I.b_buf;
   d.b_first = (I.b_base + I.b_off) / NPE_P;

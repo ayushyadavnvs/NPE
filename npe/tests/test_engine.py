@@ -143,8 +143,10 @@ def random_suite(seed, count=80):
             a_base, a_off = P * r(0, 2), P * r(0, 2)
             a_pix = a_off + cin + P * r(0, 2)
             a_signed = r(0, 1)
-        act = r(0, 2)                       # none, ReLU, ReLU6
-        relu = act != isa.ACT_NONE
+        epi = 0 if dw else r(0, 2)          # none, INTERLEAVE, ADD
+        # none, ReLU, ReLU6; activation table on dense plain / ADD layers
+        act = r(0, 3) if not dw and epi != isa.EPI_INTERLEAVE else r(0, 2)
+        relu = act in (isa.ACT_RELU, isa.ACT_RELU6)
         I = Instr(op=isa.OP_CONV, act=act,
                   kh=kh, kw=kw, sh=sh, sw=sw, pad_t=pt, pad_l=pl, pad_b=pb, pad_r=pr,
                   pad_mode=isa.PAD_CONST if image and r(0, 1) else isa.PAD_ZERO,
@@ -154,7 +156,6 @@ def random_suite(seed, count=80):
                   groups=cin if dw else 1, w_base=len(params))
         if act == isa.ACT_RELU6:
             I.act_max = r(1, 127 if I.o_signed else 255)
-        epi = 0 if dw else r(0, 2)          # none, INTERLEAVE, ADD
         if epi == isa.EPI_ADD:
             I.epi, I.b_signed = isa.EPI_ADD, r(0, 1)
             I.o_off = P * r(0, 1)
@@ -180,7 +181,7 @@ def random_suite(seed, count=80):
                    bias=rng.integers(-2 ** 15, 2 ** 15, cout),
                    M=rng.integers(1, 2 ** 31, cout),
                    S=rng.integers(36, 45, cout) if dw else rng.integers(34, 46, cout),
-                   pad=rng.integers(0, 256, cin))
+                   pad=rng.integers(0, 256, cin), lut=rng.integers(0, 256, 256))
         if epi == isa.EPI_ADD:   # Mb inside int32 needs S <= 30
             par.update(M=rng.integers(2 ** 14, 2 ** 18, cout), S=rng.integers(27, 31, cout),
                        Mb=rng.integers(-2 ** 28, 2 ** 28, cout))
@@ -192,8 +193,8 @@ def random_suite(seed, count=80):
             uses.append((a_buf, a_base + ah * aw * a_pix))
         for buf, size in uses:
             peak[buf] = max(peak.get(buf, 0), size)
-    for n in range(30):                 # max pool, GAP, fc
-        kind = n % 3
+    for n in range(40):                 # max pool, GAP, fc, upsample
+        kind = n % 4
         a_buf, o_buf = (int(b) for b in rng.permutation(bufs)[:2])
         c = P * r(1, 5)
         a_base, a_off = P * r(0, 2), P * r(0, 2)
@@ -210,6 +211,14 @@ def random_suite(seed, count=80):
                       o_base=P * r(0, 2), o_h=oh, o_w=ow, o_c=c, o_off=o_off,
                       o_pix=o_off + c + P * r(0, 1))
             peak[o_buf] = max(peak.get(o_buf, 0), I.o_base + oh * ow * I.o_pix)
+        elif kind == 3:
+            ah, aw = r(1, 6), r(1, 6)
+            o_off = P * r(0, 1)
+            I = Instr(op=isa.OP_UPSAMPLE, sh=2, sw=2, a_buf=a_buf, a_base=a_base, a_h=ah, a_w=aw,
+                      a_c=c, a_pix=a_pix, a_off=a_off, a_signed=r(0, 1), o_buf=o_buf,
+                      o_base=P * r(0, 2), o_h=2 * ah, o_w=2 * aw, o_c=c, o_off=o_off,
+                      o_pix=o_off + c + P * r(0, 1))
+            peak[o_buf] = max(peak.get(o_buf, 0), I.o_base + 4 * ah * aw * I.o_pix)
         elif kind == 1:
             ah, aw = r(1, 8), r(1, 8)
             I = Instr(op=isa.OP_GAP, a_buf=a_buf, a_base=a_base, a_h=ah, a_w=aw, a_c=c,

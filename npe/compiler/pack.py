@@ -21,6 +21,9 @@ requantized per cycle).
      PO*og + RQC*i + j (zero past PO): P int32 biases, P int32 multipliers M,
      P uint8 shifts S and, only in builds whose program uses the ADD
      epilogue, P int32 residual multipliers Mb (zero for layers without ADD).
+     A layer with act LUT has its 256-byte activation table after its Q
+     words, at q_base + cout_g * QG, byte k = lut[k], zero-padded to whole
+     Q words.
   WD depthwise weights. One word = one kernel tap of PC channel words:
      word w_base + cg * kh * kw + ky * kw + kx holds weight[P*(PC*cg+k) + c]
      of tap (ky, kx) in byte P * k + c.
@@ -80,10 +83,29 @@ def has_add(prog):
     return any(I.epi == isa.EPI_ADD for I in prog)
 
 
+def views_disjoint(I, x, y):
+    """Do views x, y ('a', 'b' or 'o') of instruction I share no element?
+    Same storage (base and pixel stride): disjoint channel ranges. Else
+    disjoint address ranges."""
+    def v(k):
+        base, off = getattr(I, k + "_base"), getattr(I, k + "_off")
+        if k == "a":
+            h, w, c = I.a_h, I.a_w, I.a_c
+        else:
+            h, w, c = I.o_h, I.o_w, (I.out_channels() if k == "o" else I.o_c)
+        pix = getattr(I, k + "_pix") or c
+        return base, pix, off, c, base + off, base + (h * w - 1) * pix + off + c
+    b1, p1, o1, c1, lo1, hi1 = v(x)
+    b2, p2, o2, c2, lo2, hi2 = v(y)
+    if (b1, p1) == (b2, p2):
+        return o1 + c1 <= o2 or o2 + c2 <= o1
+    return hi1 <= lo2 or hi2 <= lo1
+
+
 def supported(I):
     """What the engine executes: dense and depthwise conv on 8-bit data, max
     pool, GAP, and fc (int32 in, raw int32 out)."""
-    if I.op in (isa.OP_POOL_MAX, isa.OP_GAP, isa.OP_OUT) or is_fc(I):
+    if I.op in (isa.OP_POOL_MAX, isa.OP_GAP, isa.OP_OUT, isa.OP_UPSAMPLE) or is_fc(I):
         return True
     return (I.op == isa.OP_CONV and (I.groups == 1 or is_depthwise(I))
             and I.a_bits == 8 and I.o_bits == 8 and I.w_bits == 8 and not I.raw_out)
@@ -110,8 +132,16 @@ def check(I):
         words(I.a_c, I.a_pix, I.a_off, I.a_base)
         assert I.o_base == 0 and I.epi == isa.EPI_NONE
         return
+    if I.op == isa.OP_UPSAMPLE:
+        assert I.a_buf in HW_BUFS and I.o_buf in HW_BUFS and I.a_bits == 8 and I.o_c == I.a_c
+        assert (I.sh, I.sw, I.kh, I.kw) == (2, 2, 1, 1), "upsample: 2 x 2 nearest only"
+        assert (I.o_h, I.o_w) == (2 * I.a_h, 2 * I.a_w) and I.epi == isa.EPI_NONE
+        assert I.a_buf != I.o_buf or views_disjoint(I, "a", "o")
+        words(I.a_c, I.a_pix, I.a_off, I.a_base, I.o_pix, I.o_off, I.o_base)
+        return
     if I.op == isa.OP_POOL_MAX:
-        assert I.a_buf in HW_BUFS and I.o_buf in HW_BUFS and I.a_buf != I.o_buf
+        assert I.a_buf in HW_BUFS and I.o_buf in HW_BUFS
+        assert I.a_buf != I.o_buf or views_disjoint(I, "a", "o"), "pool output overlaps its input"
         assert I.a_bits == 8 and I.o_c == I.a_c and I.epi == isa.EPI_NONE
         assert max(I.pad_t, I.pad_b) < I.kh and max(I.pad_l, I.pad_r) < I.kw, \
             "a window that is all padding has no maximum"
@@ -123,7 +153,10 @@ def check(I):
         assert I.a_buf in HW_BUFS
         words(I.a_c, I.a_pix, I.a_off, I.a_base)
     words(I.o_c, I.o_pix, I.o_off, I.o_base)
-    assert I.act in (isa.ACT_NONE, isa.ACT_RELU, isa.ACT_RELU6)
+    assert I.act in (isa.ACT_NONE, isa.ACT_RELU, isa.ACT_RELU6, isa.ACT_LUT)
+    if I.act == isa.ACT_LUT:
+        assert not is_depthwise(I) and I.epi != isa.EPI_INTERLEAVE, \
+            "activation table: dense conv (plain or ADD) only"
     if I.act == isa.ACT_RELU6:
         assert 0 < I.act_max < 1 << I.o_bits
     assert I.o_buf in HW_BUFS
@@ -140,12 +173,14 @@ def check(I):
         assert not is_depthwise(I), "ADD is an epilogue of the dense conv unit"
         if I.b_buf == I.o_buf:   # in place: only over exactly the B view
             assert (I.b_base + I.b_off, I.b_pix or I.o_c) == \
-                (I.o_base + I.o_off, I.o_pix or I.o_c), "ADD output overlaps B elsewhere"
-        else:
-            assert I.o_buf != I.a_buf, "a plain conv cannot write the buffer it reads"
+                (I.o_base + I.o_off, I.o_pix or I.o_c) or views_disjoint(I, "b", "o"), \
+                "ADD output overlaps B elsewhere"
+        assert I.o_buf != I.a_buf or views_disjoint(I, "a", "o"), \
+            "a conv cannot overwrite its own input"
     elif I.epi != isa.EPI_INTERLEAVE:
         assert I.epi == isa.EPI_NONE
-        assert I.o_buf != I.a_buf, "a plain conv cannot write the buffer it reads"
+        assert I.o_buf != I.a_buf or views_disjoint(I, "a", "o"), \
+            "a conv cannot overwrite its own input"
 
 
 def cdiv(a, b):
@@ -185,7 +220,7 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
             skipped.append(n)
             continue
         check(I)
-        if I.op in (isa.OP_POOL_MAX, isa.OP_GAP, isa.OP_OUT):     # no parameters
+        if I.op in (isa.OP_POOL_MAX, isa.OP_GAP, isa.OP_OUT, isa.OP_UPSAMPLE):  # no parameters
             hw.append(I)
             continue
         p = params[I.w_base]
@@ -213,7 +248,9 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
 
     cfg = {"NPE_P": P, "NPE_PO": po, "NPE_PI": pi, "NPE_PC": pc, "NPE_RQ": rq, "NPE_RQC": rqc, "NPE_NB": nb,
            "NPE_LOG2NB": nb.bit_length() - 1, "NPE_HAS_ADD": int(add),
-           "NPE_HAS_OUT": int(any(I.op == isa.OP_OUT for I in prog))}
+           "NPE_HAS_OUT": int(any(I.op == isa.OP_OUT for I in prog)),
+           "NPE_HAS_LUT": int(any(I.act == isa.ACT_LUT for I in prog)),
+           "NPE_HAS_UP": int(any(I.op == isa.OP_UPSAMPLE for I in prog))}
     if ring is None:
         ring = 1
         while ring < 2 * group_max:
@@ -298,6 +335,12 @@ def pack_conv(I, p, mem, add, po, pi, ppw=1, rqc=None):
             mem["Q"].append(b"".join(quant_block(p, range(P * (po * og + j), P * (po * og + j + 1)), add)
                                      if j < po else quant_block({}, [], add)
                                      for j in range(j0, j0 + rqc)))
+    if I.act == isa.ACT_LUT:   # activation table: 256 bytes after the Q words
+        qw = len(mem["Q"][-1])
+        lut = (np.asarray(p["lut"], np.int64) & 0xFF).astype(np.uint8).tobytes()
+        assert len(lut) == 256
+        lut += bytes(-len(lut) % qw)
+        mem["Q"] += [lut[k:k + qw] for k in range(0, len(lut), qw)]
     if I.pad_mode == isa.PAD_CONST:
         pad = np.zeros(P * P * po * pi, np.uint8)
         pad[:I.a_c] = np.broadcast_to(np.asarray(p["pad"]), I.a_c) & 0xFF

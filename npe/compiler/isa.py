@@ -23,6 +23,8 @@ Semantics (the NumPy reference in npe/ref/isa_ref.py is the definition):
   op OUT       stream the first o_c channels of each pixel of A (H x W, HWC
                order) to the OUT stream as int32: a feature-map output
                (detection heatmaps, segmentation, several heads in turn).
+  op UPSAMPLE  nearest-neighbour upsample by sh x sw (2 x 2 in hardware):
+               out(y, x) = A(y // sh, x // sw). Same type and scale.
 
   epilogue INTERLEAVE  out channel 2i = B channel i, 2i + 1 = result channel
                i (concat + channel shuffle of two branches, no extra pass).
@@ -35,6 +37,15 @@ Semantics (the NumPy reference in npe/ref/isa_ref.py is the definition):
 
   act RELU6    clamp to [0, act_max]; act_max is 6.0 in the output's
                quantized scale.
+  act LUT      any activation (SiLU, LeakyReLU, sigmoid, h-swish, ...) as a
+               256-entry table, per layer (params "lut"): the accumulator is
+               requantized to a signed int8 pre-activation
+                 pre = clamp((acc * M + 2^(S-1)) >> S, -128, 127)
+               and out = lut[pre + 128] (a byte: int8 if o_signed, else
+               uint8), already in the output's scale. With the ADD epilogue
+               the residual joins after the activation:
+                 out = clamp(lut[pre + 128] + ((b * Mb + 2^(S-1)) >> S))
+               (the YOLO bottleneck x + act(conv(x))). Dense conv only.
 
   Precision: a_in_bits / w_bits / a_out_bits in {4, 8}; 32 for an int32
   tensor (GAP output, raw logits). Requant clamps to the out range:
@@ -44,11 +55,11 @@ Semantics (the NumPy reference in npe/ref/isa_ref.py is the definition):
 from dataclasses import dataclass, fields
 
 # ops
-OP_CONV, OP_POOL_MAX, OP_POOL_AVG, OP_GAP, OP_ADD, OP_OUT = range(6)
+OP_CONV, OP_POOL_MAX, OP_POOL_AVG, OP_GAP, OP_ADD, OP_OUT, OP_UPSAMPLE = range(7)
 # epilogues
 EPI_NONE, EPI_INTERLEAVE, EPI_ADD = range(3)
 # activations
-ACT_NONE, ACT_RELU, ACT_RELU6 = range(3)
+ACT_NONE, ACT_RELU, ACT_RELU6, ACT_LUT = range(4)
 # padding value
 PAD_ZERO, PAD_CONST = range(2)  # CONST: per-input-channel value from params
 # buffers: on-chip arena regions, plus the two AXI streams. V holds int32
@@ -122,9 +133,9 @@ def c_header():
         "",
         "#include <stdint.h>",
         "",
-        "enum { NPE_OP_CONV, NPE_OP_POOL_MAX, NPE_OP_POOL_AVG, NPE_OP_GAP, NPE_OP_ADD, NPE_OP_OUT };",
+        "enum { NPE_OP_CONV, NPE_OP_POOL_MAX, NPE_OP_POOL_AVG, NPE_OP_GAP, NPE_OP_ADD, NPE_OP_OUT, NPE_OP_UPSAMPLE };",
         "enum { NPE_EPI_NONE, NPE_EPI_INTERLEAVE, NPE_EPI_ADD };",
-        "enum { NPE_ACT_NONE, NPE_ACT_RELU, NPE_ACT_RELU6 };",
+        "enum { NPE_ACT_NONE, NPE_ACT_RELU, NPE_ACT_RELU6, NPE_ACT_LUT };",
         "enum { NPE_PAD_ZERO, NPE_PAD_CONST };",
         "enum { " + ", ".join(f"NPE_BUF_{n}" for n in BUF_NAMES) + " };",
         "",

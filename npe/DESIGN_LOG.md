@@ -246,3 +246,14 @@ LUT, BRAM_18K and URAM give the board share in brackets.
 - **Why:** detection heads end in feature maps, not an FC.
 - **Verified:** `test_engine` (ShuffleNet 59, MobileNetV2 54, random 110 instructions) bit-exact at 1/1/1. Top-level C sim: ShuffleNet golden 4/4 at 4/1/8, ShuffleNet via ONNX 2/2, FOMO (OUT) 2/2.
 - **Resources:** unchanged for builds without OUT (the unit is compiled out).
+
+### Y1. Activation table (act LUT), 2x nearest upsample, shared-buffer views
+- **ISA:** act `LUT` (3) and op `UPSAMPLE` (6). LUT: the accumulator is requantized to a signed int8 pre-activation, a per-layer 256-entry table gives the output byte (already in the output's scale), and with the ADD epilogue the rounded `b * Mb >> S` is added after the table, then clamped. This covers SiLU, LeakyReLU, sigmoid, h-swish and the YOLO bottleneck `x + act(conv(x))` in one instruction. UPSAMPLE: `out(y, x) = A(y // 2, x // 2)`. No new instruction fields.
+- **HLS:**
+  - `npe_conv.h` (only with `NPE_HAS_LUT`): before the loop the table (stored after the layer's Q words) is copied into one 256 x 8 LUTRAM per requantized lane, RQC * P copies, 256 cycles. The requant stage then does requant to int8, table read, add of the rounded residual, clamp.
+  - `npe_dwconv.h` (window unit, only with `NPE_HAS_UP`): upsample runs as a 1x1 max pool whose input pixel moves on every second output column and row. Two extra conditions on the address counters, no new ports.
+  - `npe_decode.h`: `up`, `lut`, `o_signed`; upsample is decoded to a 1x1, stride 1 window.
+- **Compiler:** `pack.py` packs the table after the Q words, sets `NPE_HAS_LUT` / `NPE_HAS_UP`, and now allows a pool, upsample or conv to read and write the same buffer when the two views share no element (needed when concat parts live in one buffer, e.g. SPPF and C2f). `cycles.py` costs the table copy and upsample.
+- **Why:** SiLU / LeakyReLU and the neck upsample are what YOLOv3/4/5/7/8-tiny/n need beyond the existing ops.
+- **Verified:** `test_engine` bit-exact (ShuffleNet 59, MNV2 54, random 120 incl. LUT convs with and without ADD and upsample) at 1/1/1/1/1, 4/1/8/1/1, 4/2/8/1/1, 2/1/8/2/2, 4/1/8/3/3. Mutating the table index or the upsample column step makes the random suite fail (checked).
+- **Resources (estimate, not synthesized):** builds without LUT or upsample are unchanged (compiled out). With LUT: RQC * P LUTRAM copies of 256 x 8 (about 32 LUTs each, ~260 LUTs at RQC 1) plus one int8 requant clamp and a 12-bit add per lane.

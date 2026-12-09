@@ -78,6 +78,16 @@ class Machine:
             assert np.abs(acc).max() < 2 ** 31, "raw output exceeds int32"
             return acc
         lo, hi = self._clamp(I)
+        if I.act == isa.ACT_LUT:   # int8 pre-activation, table, then the residual
+            pre = _requant(acc, P["M"], P["S"], -128, 127)
+            lut = np.asarray(P["lut"], np.int64) & 0xFF
+            if I.o_signed:
+                lut = np.where(lut > 127, lut - 256, lut)
+            y = lut[pre + 128]
+            if I.epi == isa.EPI_ADD:
+                b = self.read(I.b_buf, I.b_base, I.o_h, I.o_w, I.o_c, I.b_pix, I.b_off)
+                y = y + ((b * P["Mb"] + (np.int64(1) << (P["S"] - 1))) >> P["S"])
+            return np.clip(y, lo, hi)
         if I.epi == isa.EPI_ADD:   # residual: b * Mb joins before the rounding
             assert np.abs(acc).max(initial=0) < 2 ** 31, "accumulator exceeds int32"
             b = self.read(I.b_buf, I.b_base, I.o_h, I.o_w, I.o_c, I.b_pix, I.b_off)
@@ -108,6 +118,9 @@ class Machine:
             r = self._pool_max(a, I)
         elif I.op == isa.OP_GAP:
             r = a.sum(axis=(0, 1), keepdims=True)
+        elif I.op == isa.OP_UPSAMPLE:
+            r = a.repeat(I.sh, axis=0).repeat(I.sw, axis=1)
+            assert r.shape[:2] == (I.o_h, I.o_w) and I.o_c == I.a_c
         elif I.op == isa.OP_OUT:
             assert I.o_buf == isa.BUF_OUT and (I.o_h, I.o_w) == (I.a_h, I.a_w)
             r = a[..., :I.o_c]

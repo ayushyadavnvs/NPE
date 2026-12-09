@@ -45,6 +45,12 @@
 // A group shorter than PO / RQC cycles (a 1x1 layer with few input words)
 // is stretched with idle cycles, so the requant always keeps up.
 //
+// Activation table (act LUT, builds with NPE_HAS_LUT): before the loop the
+// layer's 256-byte table (after its Q words) is copied into one small RAM
+// per requantized lane (RQC * P of them, 256 cycles). The requant then gives
+// a signed int8 pre-activation, the table maps it to the output byte, and an
+// ADD epilogue adds the rounded b * Mb after that (see npe/compiler/isa.py).
+//
 // Memory ports per cycle: each buffer is read once (NB consecutive words)
 // and written once (up to 2 * PO consecutive words), see npe_mem.h.
 //
@@ -71,6 +77,32 @@ inline void npe_conv(const npe_dec_t &d, NPE_BUF_PARAMS, NPE_MEM_PARAMS) {
   // The ring slot written is never one that is being read (npe_wstream.h).
 #pragma HLS DEPENDENCE variable = W inter false
 #pragma HLS DEPENDENCE variable = W intra false
+
+#if NPE_HAS_LUT
+  ap_uint<8> lut[NPE_RQC * NPE_P][256]; // one copy per requantized lane
+#pragma HLS ARRAY_PARTITION variable = lut complete dim = 1
+#pragma HLS BIND_STORAGE variable = lut type = ram_s2p impl = lutram
+  if (d.lut) {
+    const int QBYTES = NPE_QL * NPE_RQC / 8; // bytes per Q word
+    int qa = d.q_base + d.cout_g * NPE_QG;  // the table follows the Q words
+    int k = 0;                              // byte within the Q word
+    npe_qword_t cur = 0;
+  conv_lut_load:
+    for (int e = 0; e < 256; e++) {
+#pragma HLS PIPELINE II = 1
+      if (k == 0) {
+        cur = Q[qa];
+        qa++;
+      } else {
+        cur >>= 8;
+      }
+      k = (k == QBYTES - 1) ? 0 : k + 1;
+    conv_lut_copy:
+      for (int l = 0; l < NPE_RQC * NPE_P; l++)
+        lut[l][e] = cur.range(7, 0);
+    }
+  }
+#endif
 
   // Padding word: stored after the layer's weights.
   npe_word_t pad_word = 0;
@@ -219,7 +251,25 @@ conv_loop:
         ap_int<48> extra = 0; // ADD epilogue: b * Mb joins before the rounding
         if (NPE_HAS_ADD && d.add)
           extra = npe_lane(bw, o, d.b_signed) * Mb;
-        result[j].range(8 * o + 7, 8 * o) = npe_requant(sum + bias, M, S, d.lo, d.hi, extra);
+#if NPE_HAS_LUT
+        if (d.lut) { // int8 pre-activation -> table -> + rounded b * Mb
+          ap_uint<8> pre = npe_requant(sum + bias, M, S, -128, 127);
+          ap_uint<8> t = lut[j * NPE_P + o][pre ^ 0x80]; // index pre + 128
+          ap_int<12> y = d.o_signed ? (ap_int<12>)(ap_int<8>)t : (ap_int<12>)t;
+          ap_int<48> radd = ((ap_int<49>)extra + ((ap_int<49>)1 << (S - 1))) >> S;
+          if (radd < -1024) // out of any 8-bit range: the clamp below decides
+            radd = -1024;
+          if (radd > 1023)
+            radd = 1023;
+          ap_int<12> v = y + (ap_int<12>)radd;
+          if (v < d.lo)
+            v = d.lo;
+          if (v > d.hi)
+            v = d.hi;
+          result[j].range(8 * o + 7, 8 * o) = (ap_uint<8>)v;
+        } else
+#endif
+          result[j].range(8 * o + 7, 8 * o) = npe_requant(sum + bias, M, S, d.lo, d.hi, extra);
       }
     }
 

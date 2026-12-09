@@ -33,6 +33,8 @@ def instr_cycles(I, po=1, pi=1, pc=1, rq=None, rqc=None, ppw=1):
     if pack.is_fc(I):
         cin_w = I.a_c // P
         return "fc", cout_w * (cin_w + DEPTH["fc"] + P) + CALL, I.o_c * I.a_c
+    if I.op == isa.OP_UPSAMPLE:     # window unit, one 1x1 tap per output pixel
+        return "up", pix * cdiv(cout_w, pc) + DEPTH["dw"] + CALL, 0
     if I.op == isa.OP_POOL_MAX:
         return "pool", pix * cdiv(cout_w, pc) * taps + DEPTH["dw"] + CALL, 0   # window unit
     if I.op == isa.OP_OUT:
@@ -46,7 +48,8 @@ def instr_cycles(I, po=1, pi=1, pc=1, rq=None, rqc=None, ppw=1):
     if I.a_buf == isa.BUF_IN:      # ppw image pixels per word (npe_conv.h)
         taps = I.kh * cdiv(I.kw, ppw)
     drain = cdiv(po, rqc or po)   # a group is at least this long (npe_conv.h)
-    return "conv", pix * cdiv(cout_w, po) * max(taps * cdiv(cin_w, pi), drain) + drain + DEPTH["conv"] + CALL, macs
+    lut = 256 + 3 if I.act == isa.ACT_LUT else 0   # activation table copied in first
+    return "conv", pix * cdiv(cout_w, po) * max(taps * cdiv(cin_w, pi), drain) + drain + DEPTH["conv"] + CALL + lut, macs
 
 
 def frame_cycles(prog, cfg):

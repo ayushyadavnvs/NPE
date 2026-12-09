@@ -14,6 +14,9 @@
 // Max pool: the lane-wise maximum over the window instead of the sum of
 // products; padding positions are skipped. The PC words of a group are
 // written in its last tap cycle, with no requantization.
+// Upsample (2x nearest): a pool with a 1x1 window, whose input pixel moves
+// on only every second output column and row, so each input pixel is
+// written to 2 x 2 output pixels.
 // GAP: one window of a_h x a_w with weight 1, and one channel word per group
 // (the decoder sets that up); the int32 sums of the word go to buffer V in
 // its last tap cycle. One input word per cycle, as before.
@@ -57,6 +60,7 @@ inline void npe_dwconv(const npe_dec_t &d, NPE_BUF_PARAMS, NPE_MEM_PARAMS) {
   const int total = steps + (is_dw ? drain : 0);
   const int grp = is_gap ? 1 : NPE_PC; // words per channel group
   int ox = 0;              // output pixel column
+  bool oy_odd = false;     // upsample: the output row is odd
   int cg = 0;              // channel group
   int cg_off = 0;          // its first word within the pixel: cg * grp
   int ky = 0, kx = 0;      // kernel position
@@ -206,14 +210,19 @@ dwconv_loop:
           w_addr = d.w_base;
           o_pixel += d.o_step;
           if (ox != d.out_w - 1) {
+            if (!d.up || (ox & 1)) { // upsample: next input pixel after an odd column
+              ix0 += d.stride_w;
+              a_pixel += d.a_col_step;
+            }
             ox++;
-            ix0 += d.stride_w;
-            a_pixel += d.a_col_step;
           } else { // next output row
             ox = 0;
             ix0 = -d.pad_l;
-            iy0 += d.stride_h;
-            a_row += d.a_row_step;
+            if (!d.up || oy_odd) {
+              iy0 += d.stride_h;
+              a_row += d.a_row_step;
+            }
+            oy_odd = !oy_odd;
             a_pixel = a_row;
           }
         }
