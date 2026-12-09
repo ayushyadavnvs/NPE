@@ -4,6 +4,7 @@
 #include "npe_conv.h"
 #include "npe_dwconv.h"
 #include "npe_fc.h"
+#include "npe_out.h"
 
 // Runs one instruction. Returns false if no unit of this build can run it.
 // Each unit is one `if` here.
@@ -19,6 +20,10 @@ inline bool npe_step(const npe_instr_t &instr, NPE_BUF_PARAMS, NPE_MEM_PARAMS) {
   }
   if (d.run_fc) {
     npe_fc(d, NPE_BUF_ARGS, NPE_MEM_ARGS);
+    return true;
+  }
+  if (d.run_out) {
+    npe_out(d, NPE_BUF_ARGS);
     return true;
   }
   return false;

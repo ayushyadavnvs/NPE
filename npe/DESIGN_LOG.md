@@ -235,3 +235,14 @@ LUT, BRAM_18K and URAM give the board share in brackets.
   - In MNV2 streamed, BRAM rose from 81% to 89%, because the planner moved buffers from URAM into BRAM to balance them.
   - The resident 4/2/8 builds are still at 91–96% BRAM or URAM.
   - Resident builds report a harmless SYN 201-303 warning: W's bind_storage points at an array HLS had already removed.
+
+---
+
+## Part 3: YOLO support (started 2026-12-09)
+
+### Y0. Merge the ONNX front end and the OUT op into the engine branch
+- **HLS:** `npe_out.h` (op OUT, feature map of A to the OUT stream as int32, HWC order, only in builds whose program has an OUT: `NPE_HAS_OUT`) joins the engine. `npe_engine.h` dispatches it after FC. It reads through the shared `npe_read_ab` network, so it adds no new buffer ports. The separate pool and GAP units from the front-end branch stay removed (R4a window unit).
+- **Compiler:** `npe/frontend/` (ONNX importer, PTQ, TFLite converter, FOMO model). `pack.py` sets `NPE_HAS_OUT`. `cycles.py` costs OUT at one cycle per lane. `test_onnx_import --hw` now links `npe_wfetch.cpp` and falls back to DRAM weight streaming when weights do not fit.
+- **Why:** detection heads end in feature maps, not an FC.
+- **Verified:** `test_engine` (ShuffleNet 59, MobileNetV2 54, random 110 instructions) bit-exact at 1/1/1. Top-level C sim: ShuffleNet golden 4/4 at 4/1/8, ShuffleNet via ONNX 2/2, FOMO (OUT) 2/2.
+- **Resources:** unchanged for builds without OUT (the unit is compiled out).
