@@ -195,7 +195,7 @@ The clock estimate was 4.03 ns.
   - ShuffleNet 4/2/8/2/3: 10/10.
   - MNV2 1.0@128 streamed with a 30%-starved weight stream: 2/2.
   - MNV2 x0.5 4/2/8/1/1: 2/2.
-- csynth results will be added when they come back.
+- csynth results are in "Results of R1–R4a" below.
 
 ### R4a. One window unit for depthwise, max pool and GAP
 - **HLS:**
@@ -208,4 +208,30 @@ The clock estimate was 4.03 ns.
 - **Verified:**
   - CPU bit-exact for ShuffleNet, MobileNetV2 and random layers (pool and GAP of random shapes are included), at 1/1/1/1/1, 4/1/8/1/1, 4/2/8/1/1, 2/1/8/2/2 and 4/1/8/3/3.
   - Top-level C sim: ShuffleNet streamed 20/20, MNV2 x0.5 4/2/8 2/2, and MNV2 1.0@128 streamed with a 30%-starved stream 2/2.
-  - csynth numbers will be added when they come back.
+  - csynth results are in "Results of R1–R4a" below.
+
+### Results of R1–R4a (csynth on KV260 at 5 ns, Vitis HLS 2022.2)
+LUT, BRAM_18K and URAM give the board share in brackets.
+
+| Build | Commit | Clock | LUT | FF | DSP | BRAM_18K | URAM |
+|---|---|---|---|---|---|---|---|
+| ShuffleNet streamed 4/1/8/1/1 | 5ccff7b (before) | 4.163 | 99,575 (85%) | 60,918 | – | 276 (95%) | 64 (100%) |
+| | 5f5b44b (R1–R3) | 4.163 | 94,201 (80%) | 55,680 | 381 | 196 (68%) | 40 (62%) |
+| | 77f56f6 (+R4a) | 4.163 | 92,086 (78%) | 58,531 | 370 | 180 (62%) | 40 (62%) |
+| MNV2 1.0@128 streamed 4/1/8/1/1 | 5ccff7b (before) | 4.163 | 110,171 (94%) | 80,213 | – | 234 (81%) | 56 (87%) |
+| | 5f5b44b | 4.163 | 92,405 (78%) | 55,830 | 390 | 259 (89%) | 52 (81%) |
+| | 77f56f6 | 4.163 | 90,166 (76%) | 58,672 | 379 | 259 (89%) | 52 (81%) |
+| ShuffleNet resident 4/2/8/1/1 | 5f5b44b | 3.640 | 101,294 (86%) | 55,693 | 508 | 271 (94%) | 56 (87%) |
+| | 77f56f6 | 3.640 | 99,211 (84%) | 58,621 | 497 | 271 (94%) | 56 (87%) |
+| MNV2 x0.5@96 resident 4/2/8/1/1 | 5f5b44b | 3.640 | 98,847 (84%) | 55,877 | 518 | 279 (96%) | 61 (95%) |
+| | 77f56f6 | 3.640 | 96,852 (82%) | 58,740 | 507 | 263 (91%) | 61 (95%) |
+
+- **Loops:** every pipelined loop is II=1. The outer run_program and fc_out_word loops are not pipelined, by design, as before.
+- **RTL co-sim** on 77f56f6, ShuffleNet streamed 4/1/8/1/1, 1 golden image: PASS. 323,597 cycles against 323,615 before, so fps is unchanged at 618 @200 MHz.
+- **What each fix gave:**
+  - R1–R3 give most of the saving: in the streamed builds, URAM 100% → 62% (ShuffleNet), LUT −5k to −18k, FF −5k to −24k.
+  - R4a alone gives about −2.1k LUT and −11 DSP per build, but +2.9k FF.
+- **Still open:**
+  - In MNV2 streamed, BRAM rose from 81% to 89%, because the planner moved buffers from URAM into BRAM to balance them.
+  - The resident 4/2/8 builds are still at 91–96% BRAM or URAM.
+  - Resident builds report a harmless SYN 201-303 warning: W's bind_storage points at an array HLS had already removed.
