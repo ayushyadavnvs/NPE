@@ -69,6 +69,7 @@ def build(prog, params, peak, out, no_uram=False, po=1, pi=1, pc=1, board="kv260
                 in_pixels=cfg["NPE_IN_PIXELS"], in_ppb=cfg["NPE_IN_PPB"],
                 in_beat_bits=cfg["NPE_IN_BEAT_BITS"],
                 ws_beats=mems["WS"].size // 16, streamed=sorted(streamed),
+                fm_words=cfg["NPE_FM_WORDS"] if cfg["NPE_HAS_DMA"] else 0,
                 knobs={k: cfg[f"NPE_{k.upper()}"] for k in ("po", "pi", "pc", "rq", "rqc")})
     with open(os.path.join(out, "board.json"), "w") as f:
         json.dump(info, f, indent=1)

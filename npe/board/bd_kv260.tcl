@@ -17,7 +17,8 @@
 #   npe_wfetch    m_axi 128 bit (HP1) -> npe_top w_in (streamed weights;
 #                 only in builds with NPE_W_RING > 0)
 #   Control (npe_top s_axi_CTRL, both DMA register files) from M_AXI_HPM0_FPD;
-#   DMA memory traffic to S_AXI_HP0_FPD, weight fetches to S_AXI_HP1_FPD.
+#   DMA memory traffic to S_AXI_HP0_FPD, weight fetches to S_AXI_HP1_FPD,
+#   npe_top's feature memory (m_axi_fmem, tiled layers) to S_AXI_HP2_FPD.
 #   No interrupts: the driver polls.
 set root [file normalize [file join [file dirname [info script]] ..]]
 proc env_or {name default} {
@@ -107,6 +108,15 @@ if {$ring} {
     Clk_master {Auto} Clk_slave {Auto} Clk_xbar {Auto} \
     Master {/npe_wfetch_0/m_axi_gmem} Slave {/zynq_ultra_ps_e_0/S_AXI_HP1_FPD} ddr_seg {Auto} \
     intc_ip {Auto} master_apm {0}] [get_bd_intf_pins zynq_ultra_ps_e_0/S_AXI_HP1_FPD]
+}
+# Feature memory (LOAD / STORE of tiled layers): npe_top's own AXI master,
+# on HP2 so it does not queue behind the stream DMAs or the weight fetches.
+set fm_pin [get_bd_intf_pins -quiet npe_top_0/m_axi_fmem]
+if {[llength $fm_pin]} {
+  apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
+    Clk_master {Auto} Clk_slave {Auto} Clk_xbar {Auto} \
+    Master {/npe_top_0/m_axi_fmem} Slave {/zynq_ultra_ps_e_0/S_AXI_HP2_FPD} ddr_seg {Auto} \
+    intc_ip {Auto} master_apm {0}] [get_bd_intf_pins zynq_ultra_ps_e_0/S_AXI_HP2_FPD]
 }
 # npe_top's clock and reset follow the control bus (pl_clk0).
 assign_bd_address

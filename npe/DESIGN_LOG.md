@@ -323,3 +323,4 @@ LUT, BRAM_18K and URAM give the board share in brackets.
   - Each layer goes to DRAM and back; fusing 2-3 layers per strip would cut the traffic.
   - The fc layer packs one P x P block per W word, so at PO x PI > 1 most of each W word is empty, and fc cannot stream: MobileNetV2's 1000-class fc alone is 5 MB of W at 4/1/8. Not a tiling issue, but it is what stops MNV2 @224 at 4/1/8.
   - The input image still sits whole in IN (307 KB at 320 x 320).
+- **Board (T1 follow-up):** `bd_kv260.tcl` connects `npe_top`'s `m_axi_fmem` to S_AXI_HP2_FPD; `npe_driver.py` allocates the feature memory (`fm_words` in `board.json`) and writes its address once in `load()`. Not run on the board yet.

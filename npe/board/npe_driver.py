@@ -76,9 +76,25 @@ class NPE:
         f.write(rm.n_beats.address, n)
         f.write(0x00, AP_START | AUTO_RESTART)
 
+    def set_feature_memory(self):
+        """Tiled layers: a DDR buffer for the tensors kept off chip (buffer D),
+        its address written once to npe_top's fm register."""
+        words = self.info.get("fm_words", 0)
+        rm = self.ip.register_map
+        if not words or not (hasattr(rm, "fm_1") or hasattr(rm, "fm")):
+            return
+        self.fm = allocate(8 * words, np.uint8)
+        addr = self.fm.device_address
+        if hasattr(rm, "fm_1"):         # 64-bit address in two registers
+            self.ip.write(rm.fm_1.address, addr & 0xFFFFFFFF)
+            self.ip.write(rm.fm_2.address, addr >> 32)
+        else:
+            self.ip.write(rm.fm.address, addr)
+
     def load(self):
         """Program and parameters, once (they stay on chip)."""
         self.start_fetcher()
+        self.set_feature_memory()
         for ld in self.info["loads"]:
             if ld["count"] == 0:
                 continue
