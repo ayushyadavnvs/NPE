@@ -1,0 +1,72 @@
+\section{Related Work}\label{sec:related}
+
+Venieris \emph{et al.}~\cite{venieris2018survey} classify FPGA CNN toolflows
+by architecture: streaming (one stage per layer) versus single-engine
+(one time-shared compute engine). We follow that split and add the axis that
+matters for this paper, namely what the generated hardware is specialized to.
+
+\textbf{Per-model streaming generators.}
+FINN~\cite{umuroglu2017finn} and FINN-R~\cite{blott2018finnr} build a
+pipeline of matrix-vector units, one per layer, folded to meet a throughput
+target; hls4ml~\cite{duarte2018hls4ml,fahim2021hls4ml} translates a Keras,
+PyTorch or ONNX model into an HLS project with one block per layer.
+fpgaConvNet~\cite{venieris2016fpgaconvnet} and
+DNNBuilder~\cite{zhang2018dnnbuilder} search the folding of such pipelines
+automatically. These flows give the best latency and throughput for small
+models, and the MLPerf Tiny submissions on Pynq-Z2 use
+them~\cite{borras2022openhw}. Their hardware is specialized to one model:
+different weights or shapes require a new bitstream, and the whole model must
+fit on chip, which rules out most models above MLPerf Tiny size on a
+Zynq-7020.
+
+\textbf{Fixed overlays.}
+Single-engine designs time-share one MAC array across layers under an
+instruction stream. Zhang \emph{et al.}~\cite{zhang2015optimizing} gave the
+roofline-based loop tiling that most of them build on;
+Angel-Eye~\cite{guo2018angeleye}, Caffeine~\cite{zhang2016caffeine},
+OPU and Light-OPU~\cite{yu2020opu,yu2020lightopu}, the Intel
+DLA~\cite{abdelfattah2018dla}, VTA~\cite{moreau2019vta} and the commercial AMD
+DPU~\cite{amd2023dpu} follow this pattern with different ISAs and memory
+systems. They run new models after a compile step, but the engine is designed
+once for a broad operator set, so a deployment that uses a fraction of it
+still pays for all of it. Configuration options exist (the DPU has several
+sizes and a few optional features), but they are chosen by hand from a vendor
+menu, not derived from the models.
+
+\textbf{Hybrid and design-space approaches.}
+DNNExplorer~\cite{zhang2020dnnexplorer} combines a per-layer pipeline for the
+first layers with a generic engine for the rest, chosen per model.
+TVM~\cite{chen2018tvm} with VTA, and HLS-based template libraries, expose
+engine parameters to a search. These works specialize to \emph{one} model or
+to \emph{no} model. To our knowledge none takes a set of models as the
+specification and derives the operator set, the epilogue set and the memory
+system of a single engine from their union.
+
+\textbf{Position of \NPE{}.}
+Table~\ref{tab:positioning} summarizes the comparison. \NPE{} keeps the
+single-engine, instruction-driven structure of the overlays, so models change
+without resynthesis, but generates the engine from a model set the way FINN
+and hls4ml generate a pipeline from one model. Its operators are added only
+when a model in the set needs them, and the board decides the parallelism and
+the memory technology.
+
+\begin{table}[t]
+\centering
+\caption{Where \NPE{} sits among FPGA CNN flows.}
+\label{tab:positioning}
+\setlength{\tabcolsep}{3pt}
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & FINN / hls4ml & DPU & DNNExplorer & \NPE{} \\
+\midrule
+Specialized to          & one model & none      & one model & model set \\
+New model, same ops     & resynth.  & compile   & resynth.  & compile \\
+Unused operators in HW  & none      & many      & few       & none \\
+Off-chip weights / maps & limited   & yes       & yes       & yes \\
+Sized per board         & folding   & fixed menu & search   & knobs + planner \\
+Input format            & QONNX / Keras & xmodel & Caffe/TF & QDQ ONNX, TFLite \\
+\bottomrule
+\end{tabular}}
+\end{table}

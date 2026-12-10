@@ -1,0 +1,76 @@
+% NPE paper draft. Target venue: FPL 2027 (IEEE double-column conference
+% format, 8 pages + up to 2 pages of references for a long paper).
+% Template: IEEEtran.cls V1.8b, conference mode, as required by the FPL CFP.
+% Build: `make` (pdflatex + bibtex), see README.md.
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{siunitx}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,shapes.geometric,calc}
+\usepackage[hidelinks]{hyperref}
+
+% ---- draft markers: every result not yet measured is red ------------------
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+\newcommand{\tbd}{\textcolor{red}{\textbf{XX}}}
+\newcommand{\est}{\textsuperscript{e}}   % marks a cycle-model estimate
+\newcommand{\NPE}{NPE}
+
+\begin{document}
+
+\title{One Engine for a Model Set: Generating Minimal Instruction-Driven CNN
+Accelerators from ONNX for Edge FPGAs}
+
+% Keep the author block anonymous if the FPL 2027 call asks for double-blind review.
+\author{\IEEEauthorblockN{Anonymous Author(s)}
+\IEEEauthorblockA{\todo{affiliation, for camera-ready only}}}
+
+\maketitle
+
+\begin{abstract}
+Edge FPGA deployments rarely run a single network: a product ships a
+classifier, a keyword spotter and a detector, and swaps them as requirements
+change. Existing flows force a choice between per-model dataflow accelerators
+(FINN, hls4ml), which are small and fast but must be re-synthesized for every
+model, and fixed general overlays such as the AMD DPU, which run anything but
+carry every feature on every board. We present \NPE{}, a flow that sits
+between the two. From the ONNX graphs of a \emph{set} of models it generates
+one instruction-driven engine that contains only the operators, epilogues and
+memories the set needs, sized by a small set of parallelism knobs for the
+target board. A layer-level ISA of 43 16-bit fields, a NumPy reference
+interpreter that defines its semantics, an ONNX importer with hardware-aware
+post-training quantization, a generic feature-map tiling pass and DRAM weight
+streaming let the same engine run classifiers, keyword spotting, anomaly
+detection and YOLO detection. Eight networks, from MLPerf Tiny models to
+YOLOv8n, run bit-exact against the reference, and every instruction is within
+one LSB of ONNX Runtime. On a Kria KV260, RTL co-simulation gives
+\SI{618}{fps} for ShuffleNetV2~x0.5 and \SI{353}{fps} for MobileNetV2~1.0 at
+$128\times128$ with all weights streamed from DRAM, at \SI{78}{\percent} LUT.
+\todo{on-board fps/W vs.\ DPU on KV260 and FINN/hls4ml on Pynq-Z2, one
+sentence with the headline number.}
+\end{abstract}
+
+\begin{IEEEkeywords}
+FPGA, CNN accelerator, overlay, ONNX, quantization, edge inference,
+high-level synthesis
+\end{IEEEkeywords}
+
+\input{sections/intro}
+\input{sections/related}
+\input{sections/arch}
+\input{sections/compiler}
+\input{sections/tiling}
+\input{sections/eval}
+\input{sections/conclusion}
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

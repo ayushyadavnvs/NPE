@@ -1,0 +1,231 @@
+\section{Evaluation}\label{sec:eval}
+
+% ---------------------------------------------------------------------------
+% DRAFT NOTE. Numbers in black come from the project's verified runs:
+% Vitis HLS 2022.2 csynth (KV260, 5 ns target), RTL co-simulation, and C
+% simulation against the NumPy reference. Numbers marked with a superscript e
+% come from the cycle model (within 0.3% of co-sim where both exist). Red
+% items are not measured yet and must not be filled with guesses.
+% ---------------------------------------------------------------------------
+
+\subsection{Setup}
+
+\textbf{Boards.} AMD Kria KV260 (Zynq UltraScale+ XCK26: 117k LUTs,
+1{,}248 DSPs, 144 BRAM36, 64 URAM) and TUL Pynq-Z2 (Zynq-7020: 53k LUTs, 220
+DSPs, 140 BRAM36, no URAM). \todo{ZCU104 if the size search includes it.}
+\textbf{Tools.} Vitis HLS 2022.2, target clock \SI{200}{MHz}.
+\todo{Vivado version, place-and-route clock achieved, PYNQ image version.}
+\textbf{Measurement.} \todo{power method: on-board INA260 / PMBus rails on
+KV260, external meter on Pynq-Z2; latency = host timestamp around one
+inference, throughput over 1{,}000 frames.}
+
+\textbf{Baselines.}
+(i) AMD DPU (DPUCZDX8G) on KV260 via Vitis AI, \todo{version, B4096 or the
+largest that fits, same models compiled with the Vitis AI quantizer};
+(ii) FINN and hls4ml MLPerf Tiny designs on Pynq-Z2~\cite{borras2022openhw},
+for ResNet-8, DS-CNN and the anomaly-detection autoencoder;
+(iii) the original fixed-function ShuffleNetV2 accelerator \NPE{} was derived
+from.
+
+\textbf{Models.} Table~\ref{tab:models} lists the eight networks and how each
+was verified.
+
+\begin{table}[t]
+\centering
+\caption{Models and functional verification. Every model runs bit-exact
+between the HLS engine (C simulation) and the NumPy reference.}
+\label{tab:models}
+\setlength{\tabcolsep}{2.5pt}
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+Model & Input & Source & Check vs.\ framework \\
+\midrule
+ShuffleNetV2 x0.5~\cite{ma2018shufflenetv2} & 224 & own (3 cls.) & 104/104 golden bit-exact \\
+ShuffleNetV2 x1.0 & 224 & ONNX zoo & $\le$1 LSB/instr.\ vs.\ ORT \\
+MobileNetV2~\cite{sandler2018mobilenetv2} & 96--224 & ONNX zoo & $\le$1 LSB/instr.\ \todo{trained, top-1} \\
+ResNet-8~\cite{banbury2021mlperftiny} & 32 & MLPerf Tiny & $\le$2 LSB/instr.\ vs.\ ORT \\
+DS-CNN~\cite{zhang2017hello} & 49$\times$10 & MLPerf Tiny & $\le$1 LSB/instr.\ vs.\ ORT \\
+VWW (MNv1 0.25)~\cite{chowdhery2019vww} & 96 & MLPerf Tiny & top-1 = TFLite, 20/20 \\
+AD autoencoder & 640 & MLPerf Tiny & score within \SI{0.1}{\percent} \\
+FOMO-style~\cite{edgeimpulse2022fomo} & 96 & MNv2 + head & 100\% cells = ORT \todo{trained} \\
+YOLOv8n~\cite{jocher2023yolov8} & 192, 320 & Ultralytics & detections match float \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Functional correctness}
+
+All instructions of all models are within one LSB of ONNX Runtime run
+unfused on the same inputs, except ResNet-8 (two LSB, from widening odd
+zero points to symmetric int8). The original ShuffleNetV2~x0.5 classifier
+matches its 104 golden outputs bit for bit through the ONNX path. For
+YOLOv8n at $320\times320$ with tiling and streamed weights, the boxes match
+the float model on the two standard Ultralytics test images (5/5 boxes, mean
+IoU 0.96; 2/2, IoU 0.99). \todo{COCO val mAP of YOLOv8n int8 on \NPE{} vs.\
+float, and top-1 on ImageNet val for ShuffleNet and MobileNetV2 with trained
+weights.}
+
+\subsection{Synthesis and co-simulation on KV260}
+
+Table~\ref{tab:synth} reports post-HLS resources for two builds before and
+after the resource fixes (balanced memory planner, one requantization cycle
+per \texttt{Q} word, shallow banks in BRAM, and the merged window unit).
+Every pipelined loop has II~=~1.
+
+\begin{table}[t]
+\centering
+\caption{KV260 csynth results (Vitis HLS 2022.2, \SI{5}{ns} target), knobs
+$P_O/P_I/P_C/R_Q/R_{QC}$. Before = before the resource fixes; after =
+current engine. Board share in brackets.}
+\label{tab:synth}
+\setlength{\tabcolsep}{2.2pt}
+\footnotesize
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Build & & ns & LUT & DSP & BRAM18 & URAM \\
+\midrule
+\multirow{2}{*}{\shortstack[l]{ShuffleNet x0.5\\streamed 4/1/8/1/1}}
+ & before & 4.16 & 99.6k (85) & -- & 276 (95) & 64 (100) \\
+ & after  & 4.16 & 92.1k (78) & 370 & 180 (62) & 40 (62) \\
+\multirow{2}{*}{\shortstack[l]{MNV2 1.0@128\\streamed 4/1/8/1/1}}
+ & before & 4.16 & 110.2k (94) & -- & 234 (81) & 56 (87) \\
+ & after  & 4.16 & 90.2k (76) & 379 & 259 (89) & 52 (81) \\
+\shortstack[l]{ShuffleNet x0.5\\resident 4/2/8/1/1} & after & 3.64 & 99.2k (84) & 497 & 271 (94) & 56 (87) \\
+\shortstack[l]{MNV2 x0.5@96\\resident 4/2/8/1/1} & after & 3.64 & 96.9k (82) & 507 & 263 (91) & 61 (95) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+RTL co-simulation (Table~\ref{tab:perf}) confirms the throughput: with all
+weights streamed at 4/1/8/1/1, ShuffleNetV2~x0.5 takes 323{,}597 cycles per
+frame (\SI{618}{fps} at \SI{200}{MHz}) and MobileNetV2~1.0 at $128\times128$
+takes 566{,}669 cycles (\SI{353}{fps}). With resident weights at 4/2/8/1/1,
+ShuffleNetV2~x0.5 takes 278{,}435 cycles (\SI{718}{fps}) and MobileNetV2~x0.5
+at $96\times96$ 150{,}392 cycles (\SI{1330}{fps}). The resource fixes left
+cycle counts unchanged (323{,}615 before, 323{,}597 after).
+
+\begin{table}[t]
+\centering
+\caption{Throughput on KV260 at \SI{200}{MHz}. co = RTL co-simulation,
+e = cycle model estimate, red = to be measured on board.}
+\label{tab:perf}
+\setlength{\tabcolsep}{3pt}
+\footnotesize
+\begin{tabular}{@{}lllrrr@{}}
+\toprule
+Model & Knobs & W & fps & DPU fps & fps/W \\
+\midrule
+ShuffleNet x0.5 & 4/2/8 & res. & 718\textsuperscript{co} & \tbd & \tbd \\
+ShuffleNet x0.5 & 4/1/8 & str. & 618\textsuperscript{co} & \tbd & \tbd \\
+MNV2 x0.5@96    & 4/2/8 & res. & 1{,}330\textsuperscript{co} & \tbd & \tbd \\
+MNV2 1.0@128    & 4/1/8 & str. & 353\textsuperscript{co} & \tbd & \tbd \\
+MNV2 1.0@224    & 1/1/1 & str. & 22.8\est & \tbd & \tbd \\
+VWW             & 4/1/8 & res. & 2{,}100\est & \tbd & \tbd \\
+FOMO            & 4/1/8 & res. & 1{,}200\est & \tbd & \tbd \\
+AD              & 4/1/8 & res. & 50k\est & \tbd & \tbd \\
+ResNet-8, DS-CNN& \tbd  & res. & \tbd & \tbd & \tbd \\
+YOLOv8n@192     & 4/1/8 & str. & 103\est & \tbd & \tbd \\
+YOLOv8n@320     & 4/1/8 & str.+tiled & 31.6\est & \tbd & \tbd \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Against the original fixed design.} The fixed ShuffleNet accelerator
+used 48.5k LUTs, 304 DSPs, 161 BRAM18 and 21 URAM and missed the \SI{5}{ns}
+target (\SI{3.92}{ns} estimated with \SI{-0.27}{ns} slack); its csynth
+worst-case latency was 5.43M cycles. The first generic engine at 1/1/1 used
+41.6k LUTs, 194 DSPs and 59 BRAM18 at \SI{3.62}{ns}, trading 26 more URAM for
+keeping the whole program on chip, and the cycle model gives 1.17M cycles for
+the same network. \todo{replace the csynth worst-case bound by a co-simulated
+or on-board figure for the old design, so the comparison is like for like.}
+
+\subsection{Feature-map tiling}
+
+Table~\ref{tab:tiling} gives cycle-model estimates for the tiled models. The
+DMA share is the fraction of cycles spent in \texttt{LOAD}/\texttt{STORE}; it
+is what the wider, overlapped DMA would remove. MobileNetV2 at $224\times224$
+does not fit at 4/1/8 because its 1000-class FC packs one $P\times P$ block per
+weight word and cannot stream (\SI{5}{MB} of \texttt{W}).
+\todo{fix FC packing / streaming and update this row.}
+
+\begin{table}[t]
+\centering
+\caption{Tiled models on KV260 at \SI{200}{MHz} (cycle-model estimates;
+all bit-exact in C simulation).}
+\label{tab:tiling}
+\setlength{\tabcolsep}{3pt}
+\footnotesize
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Model & Knobs & D thresh. & fps\est & DMA & DDR/frame \\
+\midrule
+YOLOv8n@320 & 1/1/1 & 64 KB  & 10.6 & 5\%  & 7.6 MB \\
+YOLOv8n@320 & 2/1/4 & 64 KB  & 19.5 & 9\%  & 7.6 MB \\
+YOLOv8n@320 & 4/1/8 & 64 KB  & 31.6 & 15\% & 7.6 MB \\
+YOLOv8n@320 & 4/1/8 & 128 KB & 33.7 & 10\% & 4.5 MB \\
+MNV2 1.0@224 & 1/1/1 & 64 KB & 22.8 & 19\% & 12.9 MB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Planned experiments}
+
+\textbf{E1: Engine vs.\ DPU on KV260.} Same models, same input sizes,
+int8 on both. Report fps, latency, board power, fps/W and resources.
+The DPU's resources are fixed by its configuration; \NPE{}'s come from the
+model set. \todo{measurements.}
+
+\textbf{E2: Engine vs.\ FINN/hls4ml on Pynq-Z2.} MLPerf Tiny ResNet-8,
+DS-CNN and AD. The point is not to beat a per-model pipeline on its own model
+but to show one bitstream running all three within a stated factor of the
+three dedicated bitstreams. Current estimates say a MobileNetV2 build at
+1/1/2 does not fit the Z-7020 (LUT \SI{116}{\percent}), and that the fixed
+non-weight logic is the limit, so the Pynq-Z2 build will be a Tiny-only set.
+\todo{fit and measure; report LUT/DSP/BRAM, fps, energy per inference.}
+
+\textbf{E3: Model-set specialization.} For several sets (Table~\ref{tab:sets}),
+compare the union build with (a) a build with every feature enabled and (b)
+the sum of per-model builds. This is the experiment that supports the central
+claim. \todo{run.}
+
+\begin{table}[t]
+\centering
+\caption{Model sets for E3: resources of the union engine vs.\ an
+all-features engine at the same knobs.}
+\label{tab:sets}
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Set & Features & LUT (union) & LUT (all) \\
+\midrule
+Tiny: ResNet-8, DS-CNN, AD & conv, dw, ADD & \tbd & \tbd \\
+Vision: SN, MNV2, VWW & + pool, INTERLEAVE & \tbd & \tbd \\
+Detect: MNV2, FOMO, YOLOv8n & + LUT, UP, OUT, DMA & \tbd & \tbd \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{E4: Board size search.} Pareto front of throughput against LUTs for
+each set on KV260, ZCU104 and Pynq-Z2 (Fig.~\ref{fig:pareto}), with the
+chosen point synthesized and measured to check the prediction.
+
+\begin{figure}[t]
+\centering
+\fbox{\parbox[c][28mm][c]{0.9\columnwidth}{\centering
+\todo{Pareto plot: fps (geomean over set) vs.\ LUT\%, one curve per board,
+synthesized points marked.}}}
+\caption{Board size search.}
+\label{fig:pareto}
+\end{figure}
+
+\textbf{E5: Ablations.} Shared vs.\ per-lane requantization; merged window
+unit vs.\ separate units; balanced vs.\ LUTRAM-minimizing planner; weight
+streaming stall rate vs.\ ring size; tiling threshold vs.\ DDR traffic.
+Several of these already have csynth data in the project's design log
+\todo{select and tabulate}.
+
+\textbf{E6: int4.} \todo{W4A8 and W4A4 accuracy and resources, if the int4
+datapath is built in time; otherwise drop and list as future work.}

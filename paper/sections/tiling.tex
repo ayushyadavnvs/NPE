@@ -1,0 +1,69 @@
+\section{Beyond On-Chip Capacity}\label{sec:tiling}
+
+A single-engine design that keeps all weights and activations on chip is
+limited to MLPerf Tiny-sized models: MobileNetV2~1.0 at $128\times128$ has
+\SI{2.2}{MB} of convolution weights, more than the whole KV260 on-chip
+memory, and YOLOv8n at $320\times320$ has activation tensors of several
+hundred kilobytes. \NPE{} removes both limits with two generic mechanisms.
+
+\subsection{DRAM weight streaming}
+
+With the original pixel-outermost loop order, every weight word was re-read
+for every output pixel, about \SI{64}{B} per cycle at $P=8$, which no DRAM
+port can sustain. Reordering the dense convolution to make the output word
+group outermost (Section~\ref{sec:arch}) means each weight is fetched once per
+inference. After the reorder, every convolution and depthwise layer of our
+models needs at most \SI{1.4}{B} per cycle at $P=8$, against roughly
+\SI{12}{B} per cycle that one 128-bit HP port can deliver; the need grows as
+$P^2$, so $P=16$ would want two ports.
+
+Streamed weights live in DRAM; only their quantization constants stay on chip.
+The weight-fetch IP walks the same program as the engine, reads each layer's
+groups with 4~KB bursts and pushes them over an AXI-Stream into a ring at the
+end of \texttt{W}. The convolution and window loops accept one beat per cycle
+while the ring has room, and a streamed convolution waits at the start of a
+group until that group is complete. Because requantization lags one group, a
+ring slot is released only after the next group's first cycles, which the
+ring size accounts for. The compiler decides per layer whether weights are
+resident or streamed (\texttt{none}, \texttt{all}, or \texttt{auto} under a
+kilobyte budget). The fetcher costs 2.9k LUTs and closes at \SI{3.65}{ns}.
+
+\subsection{Generic feature-map tiling}
+
+The ISA has a buffer \texttt{D} for a feature memory in DRAM and the
+operations \texttt{LOAD} and \texttt{STORE}, which copy a view between
+\texttt{D} and an on-chip buffer. Both sides are ordinary views, so a row
+strip of a large tensor, a channel range of a concat or a whole tensor are
+each one instruction; a 16-bit page field extends \texttt{D} addresses to 32
+bits.
+
+The tiling pass takes \emph{any} instruction whose input, operand or output
+view lies in \texttt{D} and rewrites it as a sequence of
+\texttt{LOAD}--compute--\texttt{STORE} row strips through three on-chip tiles
+($a$, $b$, $o$). It needs exactly one fact per operator: how output rows map to
+input rows. Windowed operators (convolution, depthwise, pooling) need rows
+$[y_0 s_h - p_t,\, (y_1{-}1) s_h - p_t + k_h)$; upsampling needs $[\lfloor
+y_0/2\rfloor, \lceil y_1/2\rceil)$; row-for-row operators (\texttt{OUT},
+copies) need the same rows. The pass then rewrites the strip's top and bottom
+padding (a middle strip has none, its halo rows come from \texttt{D}), picks
+the tallest strip that fits all three tiles, and emits the instructions.
+Global pooling is never split. Because the pass knows nothing about models or
+front ends, a new operator only has to declare its row mapping.
+
+The importer places a storage group in \texttt{D} when it exceeds a
+kilobyte threshold, with its own liveness-based allocator; the rest stay on
+chip. Tile $a$ and tile $b$ are kept in different buffers so the two operands
+of a residual add are read through different ports. A tiled layer's weights
+are kept on chip if they are at most \SI{16}{KB} and otherwise re-streamed per
+strip. Tiled and untiled programs give identical outputs in the reference,
+and the HLS engine in C simulation is bit-exact with the reference for
+YOLOv8n at $192\times192$ and $320\times320$ and MobileNetV2 at
+$224\times224$ (Section~\ref{sec:eval}).
+
+\textbf{Current limits.} The DMA moves one 8-byte word per cycle and does not
+overlap compute, which costs 15--\SI{50}{\percent} of runtime in the
+estimates of Table~\ref{tab:tiling}. Widening it to $N_B$ words per cycle and
+double-buffering strips are straightforward next steps
+\todo{implement both before submission, or state them as future work}.
+Layers are not fused across strips, so every tiled layer makes a round trip
+to DRAM.

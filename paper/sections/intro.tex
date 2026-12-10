@@ -1,0 +1,79 @@
+\section{Introduction}\label{sec:intro}
+
+FPGAs are attractive for edge inference because the datapath can be shaped to
+the workload: the bit widths, the parallelism and the memory hierarchy are all
+chosen at build time. Two families of tools exploit this today, and they sit
+at opposite ends of a spectrum.
+
+At one end are \emph{per-model dataflow generators} such as
+FINN~\cite{umuroglu2017finn,blott2018finnr} and
+hls4ml~\cite{duarte2018hls4ml,fahim2021hls4ml}. They unroll a network into a
+pipeline of layer-specific stages and reach very high throughput on small
+models, which is why they dominate the MLPerf Tiny FPGA
+results~\cite{banbury2021mlperftiny,borras2022openhw}. The price is that the
+hardware \emph{is} the model. Every new model, and often every retraining that
+changes a layer shape, means a new synthesis and place-and-route run, and
+models whose weights or activations do not fit on chip are hard to map at all.
+
+At the other end are \emph{general overlays} such as the AMD Deep-learning
+Processor Unit (DPU)~\cite{amd2023dpu}, Angel-Eye~\cite{guo2018angeleye},
+Light-OPU~\cite{yu2020lightopu} and the Intel DLA~\cite{abdelfattah2018dla}.
+An instruction stream drives a fixed engine, so a new model needs only a
+compile step. But the engine must support every operator the vendor expects
+any customer to use, so its area, its minimum device size and its power do not
+shrink when the deployed models are simple. The smallest DPU configuration
+does not fit the Zynq-7020 that many low-cost boards carry \todo{check the
+current DPUCZDX8G minimum and cite the product guide table}.
+
+Real edge products sit between these two ends. A camera module runs a
+classifier and a detector; a sensor hub runs keyword spotting and an anomaly
+detector; the set is known when the bitstream is built, but each member is
+retrained and replaced over the product's life. For such a \emph{model set} a
+per-model pipeline wastes area on $N$ copies and a full overlay wastes area on
+features no member uses.
+
+This paper presents \NPE{}, a flow that generates one instruction-driven
+engine for a model set. The engine has a fixed microarchitecture template, but
+which units exist, which epilogues and activation paths are compiled in, how
+wide each datapath is, and which memory technology holds each buffer are all
+derived from the ONNX graphs of the set and from the target board. Models in
+the set, and later models that use only the same operators, run by loading a
+new program and weight image; no resynthesis is needed.
+
+\NPE{} grew out of a fixed-function ShuffleNetV2 accelerator for a
+bird-versus-drone classifier, and the redesign that made it general is part of
+the story: the original design kept its multiply-accumulate (MAC) array busy
+only about \SI{45}{\percent} of the time because of model-specific passes, and
+it could run nothing but ShuffleNet. Generalizing it forced us to express
+every model-specific trick (concat-and-shuffle, residual add, the stem) as an
+ordinary instruction, and in doing so the generic engine became both smaller
+and faster than the fixed design it replaced (Section~\ref{sec:eval}).
+
+\textbf{Contributions.}
+\begin{itemize}
+\item A layer-level ISA for quantized CNNs, one instruction per layer with 43
+16-bit fields, whose semantics are defined by an executable NumPy reference
+interpreter. Tensor \emph{views} (base, shape, pixel stride, channel offset)
+turn split, concat, channel shuffle and residual add into addressing and
+fused epilogues instead of data movement (Section~\ref{sec:arch}).
+\item A parameterized HLS engine template: a dense convolution unit, a shared
+\emph{window unit} for depthwise convolution, max pooling, global pooling and
+upsampling, an FC unit, a feature-map DMA and a weight-stream ring, all
+reached through one shared buffer network. Five knobs set the MAC parallelism
+and the requantization width, and units, epilogues and activation tables that
+no model in the set uses are compiled out (Section~\ref{sec:arch}).
+\item A compiler from QDQ ONNX (and MLPerf Tiny TFLite) to that ISA, with
+hardware-aware post-training quantization, a liveness-based buffer allocator,
+a board-aware memory planner that balances UltraRAM, block RAM and LUTRAM,
+and a cycle model that matches RTL co-simulation within
+\SI{0.3}{\percent} (Section~\ref{sec:compiler}).
+\item Two generic mechanisms that remove the on-chip capacity limit: DRAM
+weight streaming enabled by an output-group-outermost loop order, and a
+front-end-independent tiling pass that splits any layer whose tensors live in
+DRAM into row strips using only each operator's row mapping
+(Section~\ref{sec:tiling}).
+\item An evaluation on eight networks, from MLPerf Tiny to YOLOv8n, all
+bit-exact against the reference, with RTL co-simulation and synthesis results
+on the Kria KV260 \todo{and on-board measurements against the DPU on KV260
+and FINN/hls4ml on Pynq-Z2} (Section~\ref{sec:eval}).
+\end{itemize}

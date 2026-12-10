@@ -1,0 +1,178 @@
+\section{Architecture}\label{sec:arch}
+
+\subsection{Execution model and ISA}
+
+A program is a list of layer-level instructions executed in order by one
+engine. Each instruction has 43 fields of 16 bits: the operation, the
+epilogue and activation, the kernel geometry (any $k_h\times k_w$, stride,
+asymmetric padding, groups), one view for each of the input $A$, the
+epilogue operand $B$ and the output $O$, signedness and bit widths, and the
+indices of the layer's weights and quantization constants.
+
+\textbf{Views.} Tensors are stored in HWC order. A view is
+$(\mathit{buf}, \mathit{base}, H, W, C, \mathit{pix}, \mathit{off})$, and
+element $(y,x,c)$ is at $\mathit{base} + (yW+x)\,\mathit{pix} + \mathit{off} +
+c$. A channel split is a view with an offset; a concat is two layers writing
+different offsets of one output tensor; neither moves data. The concat followed
+by channel shuffle in ShuffleNetV2 becomes the \texttt{INTERLEAVE} epilogue of
+the producing convolution: output channel $2i$ takes channel $i$ of $B$ and
+channel $2i{+}1$ takes result channel $i$, written in place over $B$, highest
+word first so that no input is overwritten before it is read.
+
+\textbf{Operations.} \texttt{CONV} covers dense, grouped and depthwise
+convolution and, on a $1\times1$ map, fully connected layers;
+\texttt{POOL\_MAX}, \texttt{GAP}, \texttt{UPSAMPLE} ($2\times$ nearest),
+\texttt{OUT} (stream a feature map to the host), and \texttt{LOAD} /
+\texttt{STORE} (copy a view between DRAM and the chip,
+Section~\ref{sec:tiling}). \texttt{CONV} carries a fused epilogue
+(\texttt{NONE}, \texttt{INTERLEAVE}, or residual \texttt{ADD}) and an
+activation (\texttt{NONE}, \texttt{RELU}, \texttt{RELU6}, or \texttt{LUT}).
+
+\textbf{Arithmetic.} Accumulation is int32. Requantization uses a per-channel
+integer multiplier $M$ and shift $S$~\cite{jacob2018quantization}:
+\begin{equation}
+y = \operatorname{clamp}\!\left(\left(\mathit{acc}\cdot M + b\cdot M_b +
+2^{S-1}\right) \gg S\right),
+\end{equation}
+where the $b\cdot M_b$ term is present only with the \texttt{ADD} epilogue, so
+a residual block's add costs no extra pass. With \texttt{act=LUT} the
+accumulator is first requantized to a signed int8 pre-activation that indexes
+a per-layer table of 256 int16 entries already in the output scale; the
+rounded residual is added after the table and before the final clamp. One
+mechanism thus covers SiLU, LeakyReLU, sigmoid and h-swish, and the YOLO
+bottleneck $x + \mathrm{act}(\mathrm{conv}(x))$ is a single instruction. The
+int16 entries let an activation value outside the output range be pulled back
+by the residual before clamping.
+
+\textbf{Reference semantics.} A NumPy interpreter of the ISA is the
+specification. Every hardware unit, the compiler and the tiling pass are
+checked against it instruction by instruction, and it is what makes the
+claims of bit-exactness in Section~\ref{sec:eval} precise.
+
+\subsection{Engine template}
+
+Figure~\ref{fig:arch} shows the engine. Data are stored in words of $P=8$
+int8 channels. Five knobs size it:
+$P_O$ and $P_I$ (output and input words per cycle of the dense convolution,
+so $P^2 P_O P_I$ MACs), $P_C$ (channel words per cycle of the window unit,
+$P\,P_C$ MACs), and $R_Q$, $R_{QC}$ (words requantized per cycle in the
+window and convolution units).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  blk/.style={draw, rounded corners=1pt, minimum height=5mm, align=center,
+              fill=#1},
+  blk/.default=white,
+  mem/.style={draw, minimum height=4.5mm, align=center, fill=gray!12},
+  arr/.style={-{Stealth[length=1.6mm]}, thick},
+  node distance=2.5mm]
+  % control
+  \node[blk=blue!8, minimum width=17mm] (dec) {Decoder\\(PROG)};
+  \node[blk=green!10, minimum width=23mm, right=6mm of dec, yshift=7mm] (conv)
+      {Conv unit\\$P^2 P_O P_I$ MACs};
+  \node[blk=green!10, minimum width=23mm, below=1.5mm of conv] (win)
+      {Window unit\\dw / pool / GAP / up};
+  \node[blk=green!10, minimum width=23mm, below=1.5mm of win] (fc)
+      {FC / OUT};
+  \node[blk=green!10, minimum width=23mm, below=1.5mm of fc] (dma)
+      {DMA\\LOAD / STORE};
+  % shared network
+  \node[draw, fill=orange!15, minimum width=5mm, minimum height=27mm,
+        right=5mm of win, yshift=-4mm, align=center, text width=4mm]
+        (net) {\rotatebox{90}{shared R/W network}};
+  % buffers
+  \node[mem, right=4mm of net, yshift=10mm, minimum width=16mm] (in) {IN (image)};
+  \node[mem, below=1mm of in, minimum width=16mm] (s0) {S0, A, B, C\\$N_B$ banks};
+  \node[mem, below=1mm of s0, minimum width=16mm] (v) {V (int32)};
+  % weights
+  \node[mem, above=3mm of conv, minimum width=23mm] (w) {W ring $|$ Q, WD, QD};
+  % external
+  \node[blk=gray!5, left=4mm of w, minimum width=15mm] (wf) {wfetch\\(m\_axi)};
+  \node[blk=gray!5, below=8mm of dec, minimum width=17mm] (axi)
+      {AXI-Lite,\\load / img in};
+  \node[blk=gray!5, below=4mm of dma, minimum width=23mm] (ddr) {DDR feature memory (D)};
+  \draw[arr] (dec.east) -- ++(2mm,0) |- (conv.west);
+  \draw[arr] (dec.east) -- ++(2mm,0) |- (win.west);
+  \draw[arr] (dec.east) -- ++(2mm,0) |- (fc.west);
+  \draw[arr] (dec.east) -- ++(2mm,0) |- (dma.west);
+  \draw[arr] (wf) -- (w);
+  \draw[arr] (w) -- (conv);
+  \draw[arr, <->] (conv.east) -- (conv.east -| net.west);
+  \draw[arr, <->] (win.east) -- (win.east -| net.west);
+  \draw[arr, <->] (fc.east) -- (fc.east -| net.west);
+  \draw[arr, <->] (dma.east) -- (dma.east -| net.west);
+  \draw[arr, <->] (net.east |- in) -- (in.west);
+  \draw[arr, <->] (net.east |- s0) -- (s0.west);
+  \draw[arr, <->] (net.east |- v) -- (v.west);
+  \draw[arr] (axi) -- (dec);
+  \draw[arr, <->] (dma.south) -- (ddr.north);
+\end{tikzpicture}
+\caption{\NPE{} engine template. Units drawn in green are compiled in only
+when a model in the set uses them; all of them reach the feature buffers
+through one shared read/write network.}
+\label{fig:arch}
+\end{figure}
+
+\textbf{Memories.} Feature maps live in an on-chip arena of buffers
+(\texttt{S0}, \texttt{A}, \texttt{B}, \texttt{C}), each split into $N_B$
+banks, a power of two of at least $\max(2P_O, P_I, P_C)$, with word $w$ in
+bank $w \bmod N_B$. The image buffer \texttt{IN} is banked by the number of
+pixels per input beat, and the stem packs $P/C_\mathit{in}$ pixels per word so
+the three-channel first layer does not waste seven of eight lanes.
+\texttt{V} holds int32 vectors (global-pool output, FC input). Weights and
+constants are in \texttt{W} (dense conv), \texttt{WD} (depthwise), \texttt{Q}
+and \texttt{QD}. We found that HLS achieves an initiation interval of one only
+when each bank is an explicit array with exactly one read and one write
+statement per iteration; cyclic array partitioning with run-time addresses
+gave II~=~2 in the original design.
+
+\textbf{Dense convolution unit.} The loop nest is output word group
+(outermost, descending), output pixel, $k_y$, $k_x$, input word group. One
+group's weights are therefore used for every pixel before the next group
+starts, which is what makes weight streaming possible
+(Section~\ref{sec:tiling}). Padding is generated in the address path; a
+per-channel \texttt{PAD\_CONST} value lets the compiler fold a non-zero input
+zero point. Requantization is \emph{shared}: when a group finishes, its sums
+move to pending registers and are requantized $R_{QC}$ words per cycle while
+the next group computes; groups shorter than the drain are stretched with
+idle cycles. Requantizing every lane every cycle cost about 1.3k LUTs and 3.6
+DSPs per lane and made wide builds overflow the device. The quantization
+memory \texttt{Q} is laid out one requantization cycle per word, so the
+requant stage reads a constant slice and needs no block-select multiplexer.
+
+\textbf{Window unit.} Depthwise convolution, max pooling, global average
+pooling and upsampling share one loop, one address generator and one
+read/write port. Max pooling keeps a running maximum instead of a sum and
+skips padding taps; GAP is decoded into a single $H\times W$ window with unit
+weight that writes int32 sums to \texttt{V} (the $1/HW$ is folded into the next
+layer's scale); upsampling is a $1\times1$ pool whose input pixel advances on
+every second output column and row. Merging the three former units removed
+their duplicated bank rotators.
+
+\textbf{FC and OUT.} The FC unit writes int32 logits to the output stream;
+\texttt{OUT} streams any feature map, which detection and segmentation heads
+need. A run is a \texttt{DATAFLOW} region of the executor and a sender with a
+64-deep FIFO, so multi-head outputs (e.g.\ YOLO's six maps) do not need an
+output buffer.
+
+\textbf{Interfaces.} An AXI-Lite port sets the mode and counts; a 64-bit
+AXI-Stream loads the program and the on-chip weight memories; the image
+arrives on a second AXI-Stream, so a camera pipeline, a DMA or the processor
+can feed it; results leave as an int32 AXI-Stream with \texttt{TLAST}. A
+separate weight-fetch IP reads streamed weights from DRAM with 4~KB bursts,
+and an AXI master port reaches the feature memory in DRAM.
+
+\textbf{Compile-time pruning.} The build defines
+\texttt{NPE\_HAS\_ADD}, \texttt{\_LUT}, \texttt{\_UP}, \texttt{\_OUT} and
+\texttt{\_DMA} from the union of the model set's programs; disabled paths and
+units are removed by the HLS front end, and the corresponding fields in
+\texttt{Q} disappear. A ShuffleNet-only build therefore has no residual,
+table, upsample or DMA logic, while a set containing YOLOv8n gains all of
+them.
+
+\textbf{Precision.} The ISA carries input, weight and output bit widths in
+$\{4, 8\}$ per layer. The current hardware implements int8;
+\todo{int4 / W4A8 datapath: describe packing two int4 MACs per DSP, or move
+int4 to future work if not built before submission.}

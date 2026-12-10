@@ -1,0 +1,104 @@
+\section{Compiler}\label{sec:compiler}
+
+Figure~\ref{fig:flow} shows the flow. Its input is a set of quantized models
+and a target board; its outputs are one HLS configuration header for the set
+and, per model, a program and a load image.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize,
+  st/.style={draw, rounded corners=1pt, align=center, minimum height=5mm,
+             text width=19mm, fill=#1},
+  st/.default=white,
+  arr/.style={-{Stealth[length=1.6mm]}, thick}, node distance=2.2mm]
+  \node[st=gray!8] (in1) {Float ONNX\\(PyTorch)};
+  \node[st=gray!8, below=of in1] (in2) {int8 TFLite\\(MLPerf Tiny)};
+  \node[st, right=4mm of in1] (ptq) {HW-aware PTQ};
+  \node[st, right=4mm of in2] (t2o) {TFLite $\to$ QDQ};
+  \node[st=blue!8, right=4mm of ptq, yshift=-3.6mm] (imp) {Importer\\(per model)};
+  \node[st=blue!8, below=of imp] (tile) {Tiling pass};
+  \node[st=blue!8, below=of tile] (ws) {Stream / resident};
+  \node[st=orange!12, below=of ws] (set) {Set union:\\features, sizes};
+  \node[st=orange!12, left=4mm of set] (mp) {Memory planner\\+ cycle model};
+  \node[st=gray!8, left=4mm of mp] (brd) {Board, knobs};
+  \node[st=green!10, below=of set] (out1) {npe\_config.h\\(one per set)};
+  \node[st=green!10, left=4mm of out1] (out2) {program + load.bin\\(per model)};
+  \draw[arr] (in1) -- (ptq); \draw[arr] (in2) -- (t2o);
+  \draw[arr] (ptq.east) -- (imp.west |- ptq.east);
+  \draw[arr] (t2o.east) -- ++(1.5mm,0) |- (imp.west);
+  \draw[arr] (imp) -- (tile); \draw[arr] (tile) -- (ws); \draw[arr] (ws) -- (set);
+  \draw[arr] (brd) -- (mp); \draw[arr, <->] (mp) -- (set);
+  \draw[arr] (set) -- (out1); \draw[arr] (set.south west) -- (out2.north east);
+\end{tikzpicture}
+\caption{Compilation flow. Blue stages run per model; orange stages see the
+whole model set.}
+\label{fig:flow}
+\end{figure}
+
+\subsection{Front ends and quantization}
+
+The main input is a QDQ ONNX graph, as exported from PyTorch. For float
+models, a hardware-aware post-training quantizer folds batch normalization,
+folds the input normalization into the first layer so the engine consumes raw
+pixels, forces the inputs of a concat to share one scale (so a concat stays a
+pure view), and leaves the convolution that feeds a residual add unquantized
+so that the add can be fused. Activations computed by table are quantized at
+their pre-activation, which is the table index. MLPerf Tiny ships int8
+TFLite models; a converter turns them into QDQ ONNX keeping the original
+integers, and turns multilayer perceptrons (the anomaly-detection
+autoencoder) into $1\times1$ convolutions on a $1\times1$ map.
+
+\subsection{Importer}
+
+The importer walks the graph and emits one instruction per layer. Each tensor
+carries a map from logical to physical channels, so channel counts that are not
+multiples of $P$ (58 and 116 in ShuffleNetV2~x1.0, for instance) are padded
+without breaking concat and split views. Pattern rules fold concat followed by
+channel shuffle into \texttt{INTERLEAVE}, a residual \texttt{Add} into the
+\texttt{ADD} epilogue of the producer, SiLU, LeakyReLU, HardSigmoid and
+HardSwish into an activation table, and \texttt{Resize} by two into
+\texttt{UPSAMPLE}. A non-zero input zero point becomes a \texttt{PAD\_CONST}
+value plus a bias correction. Several graph outputs become several
+\texttt{OUT} instructions. A liveness-based allocator places tensors in the
+on-chip buffers, storing views that together form a whole tensor (the split
+inside a C2f block, for example) only once.
+
+\subsection{Model sets}
+
+The engine configuration is the union over the set: an operator, epilogue or
+activation path is compiled in if any model uses it, and each memory is sized
+for the largest requirement of any member. Because instructions address
+buffers through views and every unit is driven by the instruction fields, a
+model's program does not depend on which other models share the bitstream.
+\todo{the set-level build is a thin layer over the per-model pack step:
+implement \texttt{build.py --models a,b,c} and report the union configuration
+for the evaluated sets in Table~\ref{tab:sets}.}
+
+\subsection{Memory planner and cycle model}
+
+Wider knobs make the weight and constant memories wider and the feature
+buffers more banked, which changes the best RAM technology for each. The
+planner enumerates the assignment of each of the nine memories to UltraRAM,
+block RAM or LUTRAM using standard primitive tiling estimates, and picks the
+plan whose fullest RAM resource (as a share of the board) is least full, then
+the fewest LUTRAM LUTs. It first tries to keep \SI{15}{\percent} of URAM and
+BRAM free and LUTRAM below \SI{5}{\percent} of the LUTs, and relaxes these
+limits only if nothing fits. An earlier planner that minimized LUTRAM filled
+URAM to 95--\SI{100}{\percent}; the balanced planner brought the streamed
+ShuffleNet build to \SI{62}{\percent} URAM and \SI{62}{\percent} BRAM
+(Table~\ref{tab:synth}).
+
+A cycle model counts each unit's loop trips, pipeline depth, requant drain,
+weight-stream waits and DMA cycles. It matched RTL co-simulation within
+\SI{0.3}{\percent} on ShuffleNetV2 and MobileNetV2, which is why we use it
+for the board size search and mark its outputs as estimates.
+
+\subsection{Board size search}
+
+Given a model set and a board, the knob space
+$(P_O, P_I, P_C, R_Q, R_{QC})$ is small (a few hundred points). For each point
+the planner checks memory fit, a LUT/DSP model fitted to synthesis results
+predicts logic, and the cycle model predicts throughput for every member; the
+search returns the Pareto front of throughput versus resources.
+\todo{run the search for KV260, ZCU104 and Pynq-Z2 and fill
+Fig.~\ref{fig:pareto}; state the LUT model and its error against csynth.}

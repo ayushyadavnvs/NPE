@@ -1,0 +1,12 @@
+\section{Conclusion}\label{sec:conclusion}
+
+\NPE{} generates one instruction-driven CNN engine from the ONNX graphs of a
+model set. A layer-level ISA with tensor views and fused epilogues, a
+parameterized HLS template whose units are compiled in only when the set needs
+them, a board-aware memory planner, DRAM weight streaming and a
+front-end-independent tiling pass let the same flow cover MLPerf Tiny models,
+mobile classifiers and YOLOv8n, all bit-exact against an executable reference.
+\todo{one sentence with the headline board result against the DPU and
+FINN/hls4ml.} Future work: int4 and mixed precision in hardware, a wider and
+overlapped feature DMA, layer fusion across tiles, and placing the model set's
+programs in a single load image that the host switches at run time.
