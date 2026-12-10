@@ -36,6 +36,11 @@ KNOBS = dict(po=1, pi=1, pc=1, rq=0, rqc=0, ppb=4)   # set by main(); rq 0: = pc
 
 def image(m, cfg, b):
     """Byte image of reference buffer b, padded to the hardware buffer size."""
+    if b == isa.BUF_D:      # DRAM feature memory, one byte per channel
+        out = np.zeros(cfg["NPE_FM_WORDS"] * pack.P, np.uint8)
+        if b in m.buf:
+            out[:len(m.buf[b])] = m.buf[b] & 0xFF
+        return out.tobytes()
     if b == isa.BUF_V:      # int32 per channel
         out = np.zeros(cfg["NPE_V_WORDS"] * pack.P, "<i4")
         if b in m.buf:
@@ -59,8 +64,9 @@ def run_suite(name, prog, params, peak, inp=None, state=None):
     for b in pack.HW_BUFS:
         sizes[b] = cfg[f"NPE_BUF_{isa.BUF_NAMES[b]}_WORDS"] * pack.P
     sizes[isa.BUF_V] = cfg["NPE_V_WORDS"] * pack.P
+    sizes[isa.BUF_D] = cfg["NPE_FM_WORDS"] * pack.P
     sizes.setdefault(isa.BUF_OUT, 1)
-    state_bufs = pack.HW_BUFS + [isa.BUF_V]
+    state_bufs = pack.HW_BUFS + [isa.BUF_V, isa.BUF_D]
     m = Machine(params, sizes)
     if inp is not None:
         m.write(isa.BUF_IN, 0, inp.astype(np.int64), 0, 0)
@@ -193,8 +199,8 @@ def random_suite(seed, count=80):
             uses.append((a_buf, a_base + ah * aw * a_pix))
         for buf, size in uses:
             peak[buf] = max(peak.get(buf, 0), size)
-    for n in range(40):                 # max pool, GAP, fc, upsample
-        kind = n % 4
+    for n in range(50):                 # max pool, GAP, fc, upsample, LOAD / STORE
+        kind = n % 5
         a_buf, o_buf = (int(b) for b in rng.permutation(bufs)[:2])
         c = P * r(1, 5)
         a_base, a_off = P * r(0, 2), P * r(0, 2)
@@ -211,6 +217,22 @@ def random_suite(seed, count=80):
                       o_base=P * r(0, 2), o_h=oh, o_w=ow, o_c=c, o_off=o_off,
                       o_pix=o_off + c + P * r(0, 1))
             peak[o_buf] = max(peak.get(o_buf, 0), I.o_base + oh * ow * I.o_pix)
+        elif kind == 4:   # LOAD or STORE: one side in D at a large address
+            ah, aw = r(1, 6), r(1, 6)
+            o_off = P * r(0, 1)
+            dbase = P * r(40000, 140000)    # mostly past 64K words: d_page used
+            load = r(0, 1)
+            I = Instr(op=isa.OP_LOAD if load else isa.OP_STORE,
+                      a_buf=isa.BUF_D if load else a_buf, a_base=dbase if load else a_base,
+                      a_h=ah, a_w=aw, a_c=c, a_pix=a_pix, a_off=a_off,
+                      o_buf=o_buf if load else isa.BUF_D, o_base=P * r(0, 2) if load else dbase,
+                      o_h=ah, o_w=aw, o_c=c, o_off=o_off, o_pix=o_off + c + P * r(0, 1))
+            if load:
+                peak[isa.BUF_D] = max(peak.get(isa.BUF_D, 0), dbase + ah * aw * a_pix)
+                peak[o_buf] = max(peak.get(o_buf, 0), I.o_base + ah * aw * I.o_pix)
+                peak[a_buf] = max(peak.get(a_buf, 0), 1)
+            else:
+                peak[isa.BUF_D] = max(peak.get(isa.BUF_D, 0), dbase + ah * aw * I.o_pix)
         elif kind == 3:
             ah, aw = r(1, 6), r(1, 6)
             o_off = P * r(0, 1)
@@ -236,7 +258,7 @@ def random_suite(seed, count=80):
                                M=np.zeros(cout, np.int64), S=np.ones(cout, np.int64)))
             peak[isa.BUF_V] = max(peak.get(isa.BUF_V, 0), I.a_base + cin)
             peak[isa.BUF_OUT] = max(peak.get(isa.BUF_OUT, 0), cout)
-        if I.a_buf != isa.BUF_V:
+        if I.a_buf not in (isa.BUF_V, isa.BUF_D):
             peak[a_buf] = max(peak.get(a_buf, 0), a_base + ah * aw * a_pix)
         prog.append(I)
     peak[isa.BUF_IN] = 12 * 12 * in_c
@@ -245,9 +267,9 @@ def random_suite(seed, count=80):
 
     def state(m):   # fresh random bytes before each instruction, signed if A is
         I = next(it)
-        for b in bufs:
+        for b in bufs + ([isa.BUF_D] if isa.BUF_D in m.buf else []):
             m.buf[b][:] = rng.integers(0, 256, len(m.buf[b]))
-        if I.a_signed and I.a_buf != isa.BUF_V:
+        if I.a_signed and I.a_buf not in (isa.BUF_V, isa.BUF_D):
             v = m.buf[I.a_buf]
             v[v > 127] -= 256
         if I.epi == isa.EPI_ADD and I.b_signed:

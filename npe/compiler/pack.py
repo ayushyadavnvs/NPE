@@ -105,7 +105,8 @@ def views_disjoint(I, x, y):
 def supported(I):
     """What the engine executes: dense and depthwise conv on 8-bit data, max
     pool, GAP, and fc (int32 in, raw int32 out)."""
-    if I.op in (isa.OP_POOL_MAX, isa.OP_GAP, isa.OP_OUT, isa.OP_UPSAMPLE) or is_fc(I):
+    if I.op in (isa.OP_POOL_MAX, isa.OP_GAP, isa.OP_OUT, isa.OP_UPSAMPLE, isa.OP_LOAD,
+                isa.OP_STORE) or is_fc(I):
         return True
     return (I.op == isa.OP_CONV and (I.groups == 1 or is_depthwise(I))
             and I.a_bits == 8 and I.o_bits == 8 and I.w_bits == 8 and not I.raw_out)
@@ -132,6 +133,13 @@ def check(I):
         words(I.a_c, I.a_pix, I.a_off, I.a_base)
         assert I.o_base == 0 and I.epi == isa.EPI_NONE
         return
+    if I.op in (isa.OP_LOAD, isa.OP_STORE):
+        load = I.op == isa.OP_LOAD
+        assert (I.a_buf == isa.BUF_D and I.o_buf in HW_BUFS) if load else \
+            (I.a_buf in HW_BUFS and I.o_buf == isa.BUF_D)
+        assert (I.o_h, I.o_w, I.o_c) == (I.a_h, I.a_w, I.a_c) and I.epi == isa.EPI_NONE
+        words(I.a_c, I.a_pix, I.a_off, I.a_base, I.o_pix, I.o_off, I.o_base)
+        return
     if I.op == isa.OP_UPSAMPLE:
         assert I.a_buf in HW_BUFS and I.o_buf in HW_BUFS and I.a_bits == 8 and I.o_c == I.a_c
         assert (I.sh, I.sw, I.kh, I.kw) == (2, 2, 1, 1), "upsample: 2 x 2 nearest only"
@@ -148,7 +156,8 @@ def check(I):
         words(I.a_c, I.a_pix, I.a_off, I.a_base, I.o_pix, I.o_off, I.o_base)
         return
     if I.a_buf == isa.BUF_IN:
-        assert I.a_c <= P and I.a_pix in (0, I.a_c) and I.a_off == 0 and I.a_base == 0
+        # a row strip of the image (tiling) starts at a whole pixel
+        assert I.a_c <= P and I.a_pix in (0, I.a_c) and I.a_off == 0 and I.a_base % I.a_c == 0
     else:
         assert I.a_buf in HW_BUFS
         words(I.a_c, I.a_pix, I.a_off, I.a_base)
@@ -213,6 +222,8 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
     ql = 13 * P if add else 9 * P             # bytes of one Q block
     mem = {k: [] for k in ("W", "WD", "Q", "QD", "WS")}
     group_max = 0   # largest streamed group, words
+    done = {}       # parameter index -> its packed instruction (resident weights)
+    qdone = {}      # parameter index -> q_base (streamed weights)
     hw, skipped = [], []
     for n, I in enumerate(prog):
         if not supported(I):
@@ -220,10 +231,15 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
             skipped.append(n)
             continue
         check(I)
-        if I.op in (isa.OP_POOL_MAX, isa.OP_GAP, isa.OP_OUT, isa.OP_UPSAMPLE):  # no parameters
+        if I.op in (isa.OP_POOL_MAX, isa.OP_GAP, isa.OP_OUT, isa.OP_UPSAMPLE, isa.OP_LOAD,
+                    isa.OP_STORE):  # no parameters
             hw.append(I)
             continue
         p = params[I.w_base]
+        if I.w_base in done and n not in stream:   # strips of one tiled layer share it
+            J = done[I.w_base]
+            hw.append(dataclasses.replace(I, w_base=J.w_base, q_base=J.q_base))
+            continue
         if is_fc(I):
             hw.append(pack_fc(I, p, mem, add, po, pi, rqc))
         elif is_depthwise(I):
@@ -232,8 +248,12 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
             hw.append(pack_depthwise(I, p, mem, pc, rq))
         elif n in stream:
             assert streamable(I), f"layer {n} cannot stream its weights"
-            tmp = {"W": [], "Q": mem["Q"]}
+            again = I.w_base in qdone      # another strip of a tiled layer: same Q words
+            tmp = {"W": [], "Q": [] if again else mem["Q"]}
             J = pack_conv(I, p, tmp, add, po, pi, ppw, rqc)
+            if again:
+                J = dataclasses.replace(J, q_base=qdone[I.w_base])
+            qdone[I.w_base] = J.q_base
             per = I.kh * I.kw * cdiv(cdiv(I.a_c, P), pi)
             groups = [tmp["W"][g * per:(g + 1) * per] for g in range(cdiv(I.o_c // P, po))]
             for g in reversed(groups):          # the engine walks og downwards
@@ -242,14 +262,27 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
             hw.append(dataclasses.replace(J, w_base=0, w_stream=1))
         else:
             hw.append(pack_conv(I, p, mem, add, po, pi, ppw, rqc))
+        if n not in stream:
+            done[I.w_base] = hw[-1]
 
     # Tensor bases in the engine's program are word addresses (the reference
-    # program's are element addresses): 16-bit fields then reach 512 KB.
+    # program's are element addresses): 16-bit fields then reach 512 KB. A
+    # D (DRAM) view's word address is split: d_page * 65536 + base. On the
+    # image (IN) the base is a pixel address, split the same way.
     for n, I in enumerate(hw):
         if n not in skipped:
-            assert all(b % P == 0 for b in (I.a_base, I.b_base, I.o_base)), I
-            hw[n] = dataclasses.replace(I, a_base=I.a_base // P, b_base=I.b_base // P,
-                                        o_base=I.o_base // P)
+            from_in = I.a_buf == isa.BUF_IN
+            assert all(b % P == 0 for b in ((0 if from_in else I.a_base), I.b_base, I.o_base)), I
+            a, b, o = I.a_base // P, I.b_base // P, I.o_base // P
+            page = 0
+            if from_in:     # the image: a pixel address, high half in d_page
+                px = I.a_base // I.a_c
+                page, a = px >> 16, px & 0xFFFF
+            if I.a_buf == isa.BUF_D:
+                page, a = a >> 16, a & 0xFFFF
+            if I.o_buf == isa.BUF_D:
+                page, o = o >> 16, o & 0xFFFF
+            hw[n] = dataclasses.replace(I, a_base=a, b_base=b, o_base=o, d_page=page)
 
     def buf_words(elems):   # NB banks, plus NB words of slack for vector reads
         return cdiv(cdiv(elems, P) + nb, nb) * nb
@@ -258,7 +291,9 @@ def pack(prog, params, peak, po=1, pi=1, pc=1, rq=None, rqc=None, ppb=4, stream=
            "NPE_LOG2NB": nb.bit_length() - 1, "NPE_HAS_ADD": int(add),
            "NPE_HAS_OUT": int(any(I.op == isa.OP_OUT for I in prog)),
            "NPE_HAS_LUT": int(any(I.act == isa.ACT_LUT for I in prog)),
-           "NPE_HAS_UP": int(any(I.op == isa.OP_UPSAMPLE for I in prog))}
+           "NPE_HAS_UP": int(any(I.op == isa.OP_UPSAMPLE for I in prog)),
+           "NPE_HAS_DMA": int(any(I.op in (isa.OP_LOAD, isa.OP_STORE) for I in prog)),
+           "NPE_FM_WORDS": max(cdiv(peak.get(isa.BUF_D, 0), P), 1)}
     if ring is None:
         ring = 1
         while ring < 2 * group_max:

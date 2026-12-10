@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
   hls::stream<npe_img_beat_t> img_in;
   hls::stream<npe_out_beat_t> out;
   hls::stream<npe_ws_t> w_in;
+  std::vector<npe_word_t> fm(NPE_FM_WORDS); // the feature memory in DRAM
 #ifdef NPE_SHIM_STREAM // the g++ shim only; Vitis streams have no starve hook
   if (argc >= 4)
     w_in.starve = atoi(argv[3]);
@@ -71,7 +72,7 @@ int main(int argc, char **argv) {
       beat.last = (b == n_beats - 1);
       load_in.write(beat);
     }
-    npe_top(load_in, img_in, out, w_in, modes[m], hdr[m], 0);
+    npe_top(load_in, img_in, out, w_in, fm.data(), modes[m], hdr[m], 0);
     if (!load_in.empty()) {
       printf("load mode %d left %d beats unread\n", modes[m], (int)load_in.size());
       return 2;
@@ -107,7 +108,7 @@ int main(int argc, char **argv) {
 #ifdef NPE_SHIM_STREAM
     int starve = w_in.starve;
 #endif
-    npe_top(load_in, img_in, out, w_in, NPE_RUN, hdr[0], n_out);
+    npe_top(load_in, img_in, out, w_in, fm.data(), NPE_RUN, hdr[0], n_out);
 #ifdef NPE_SHIM_STREAM
     w_in.starve = 0; // size check below must see the real queue
 #endif

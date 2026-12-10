@@ -4,13 +4,14 @@
 
 #include <stdint.h>
 
-enum { NPE_OP_CONV, NPE_OP_POOL_MAX, NPE_OP_POOL_AVG, NPE_OP_GAP, NPE_OP_ADD, NPE_OP_OUT, NPE_OP_UPSAMPLE };
+enum { NPE_OP_CONV, NPE_OP_POOL_MAX, NPE_OP_POOL_AVG, NPE_OP_GAP, NPE_OP_ADD, NPE_OP_OUT, NPE_OP_UPSAMPLE,
+       NPE_OP_LOAD, NPE_OP_STORE };
 enum { NPE_EPI_NONE, NPE_EPI_INTERLEAVE, NPE_EPI_ADD };
 enum { NPE_ACT_NONE, NPE_ACT_RELU, NPE_ACT_RELU6, NPE_ACT_LUT };
 enum { NPE_PAD_ZERO, NPE_PAD_CONST };
-enum { NPE_BUF_IN, NPE_BUF_OUT, NPE_BUF_S0, NPE_BUF_A, NPE_BUF_B, NPE_BUF_C, NPE_BUF_V };
+enum { NPE_BUF_IN, NPE_BUF_OUT, NPE_BUF_S0, NPE_BUF_A, NPE_BUF_B, NPE_BUF_C, NPE_BUF_V, NPE_BUF_D };
 
-// One layer. 42 x 16-bit fields; field order = binary program order.
+// One layer. 43 x 16-bit fields; field order = binary program order.
 struct npe_instr_t {
   uint16_t op;
   uint16_t epi;
@@ -54,9 +55,10 @@ struct npe_instr_t {
   uint16_t w_base;
   uint16_t q_base;
   uint16_t w_stream;
+  uint16_t d_page;
 };
 
-#define NPE_INSTR_FIELDS 42
+#define NPE_INSTR_FIELDS 43
 
 // X(name, index) for every field: field i is bits [16i + 15 : 16i] of a
 // packed instruction word.
@@ -102,6 +104,7 @@ struct npe_instr_t {
   X(w_bits, 38) \
   X(w_base, 39) \
   X(q_base, 40) \
-  X(w_stream, 41)
+  X(w_stream, 41) \
+  X(d_page, 42)
 
 #endif // NPE_ISA_H_

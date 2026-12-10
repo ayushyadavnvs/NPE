@@ -26,6 +26,7 @@ static npe_wring_t WR;
 static npe_dwword_t WD[NPE_WD_WORDS];
 static npe_qword_t Q[NPE_Q_WORDS];
 static npe_qdword_t QD[NPE_QD_WORDS];
+static npe_word_t FM[NPE_FM_WORDS]; // feature memory in DRAM (buffer D)
 
 static std::vector<uint8_t> read_bytes(FILE *f, size_t n) {
   std::vector<uint8_t> v(n);

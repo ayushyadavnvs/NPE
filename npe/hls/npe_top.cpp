@@ -41,7 +41,7 @@ static void npe_exec(hls::stream<npe_img_beat_t> &img_in, hls::stream<npe_ws_t> 
                      npe_word_t A[NPE_NB][NPE_ROWS(NPE_BUF_A_WORDS)],
                      npe_word_t B[NPE_NB][NPE_ROWS(NPE_BUF_B_WORDS)],
                      npe_word_t C[NPE_NB][NPE_ROWS(NPE_BUF_C_WORDS)], npe_vword_t V[NPE_V_WORDS],
-                     npe_wring_t &WR, hls::stream<npe_acc_t> &results) {
+                     npe_wring_t &WR, npe_word_t *FM, hls::stream<npe_acc_t> &results) {
 read_image:
   for (int i = 0; i < (NPE_IN_PIXELS + NPE_IN_PPB - 1) / NPE_IN_PPB; i++) {
 #pragma HLS PIPELINE II = 1
@@ -54,7 +54,7 @@ run_program:
   for (int pc = 0; pc < count; pc++) {
 #pragma HLS LOOP_TRIPCOUNT min = 1 max = 64 avg = 59
     npe_instr_t instr = npe_unpack(PROG[pc]);
-    npe_step(instr, IN, S0, A, B, C, V, results, W, WD, Q, QD, w_in, WR);
+    npe_step(instr, IN, S0, A, B, C, V, results, FM, W, WD, Q, QD, w_in, WR);
   }
 }
 
@@ -87,22 +87,27 @@ static void npe_run(hls::stream<npe_img_beat_t> &img_in, hls::stream<npe_out_bea
                     npe_word_t A[NPE_NB][NPE_ROWS(NPE_BUF_A_WORDS)],
                     npe_word_t B[NPE_NB][NPE_ROWS(NPE_BUF_B_WORDS)],
                     npe_word_t C[NPE_NB][NPE_ROWS(NPE_BUF_C_WORDS)], npe_vword_t V[NPE_V_WORDS],
-                    npe_wring_t &WR) {
+                    npe_wring_t &WR, npe_word_t *FM) {
 #pragma HLS DATAFLOW
   hls::stream<npe_acc_t> results("results");
 #pragma HLS STREAM variable = results depth = 64
-  npe_exec(img_in, w_in, count, PROG, W, WD, Q, QD, IN, S0, A, B, C, V, WR, results);
+  npe_exec(img_in, w_in, count, PROG, W, WD, Q, QD, IN, S0, A, B, C, V, WR, FM, results);
   npe_send(results, out, n_out);
 }
 
 void npe_top(hls::stream<npe_load_beat_t> &load_in,
              hls::stream<npe_img_beat_t> &img_in,
              hls::stream<npe_out_beat_t> &out, hls::stream<npe_ws_t> &w_in,
-             int mode, int count, int n_out) {
+             npe_word_t *fm, int mode, int count, int n_out) {
 #pragma HLS INTERFACE mode = axis port = load_in
 #pragma HLS INTERFACE mode = axis port = w_in
 #pragma HLS INTERFACE mode = axis port = img_in
 #pragma HLS INTERFACE mode = axis port = out
+  // Feature memory in DRAM (LOAD / STORE): the host allocates NPE_FM_WORDS
+  // words and writes the address once.
+#pragma HLS INTERFACE mode = m_axi port = fm offset = slave bundle = fmem \
+    max_read_burst_length = 64 max_write_burst_length = 64 depth = NPE_FM_WORDS
+#pragma HLS INTERFACE mode = s_axilite port = fm bundle = CTRL
 #pragma HLS INTERFACE mode = s_axilite port = mode bundle = CTRL
 #pragma HLS INTERFACE mode = s_axilite port = count bundle = CTRL
 #pragma HLS INTERFACE mode = s_axilite port = n_out bundle = CTRL
@@ -160,5 +165,5 @@ void npe_top(hls::stream<npe_load_beat_t> &load_in,
   }
 
   // NPE_RUN: image in, program, results out.
-  npe_run(img_in, out, w_in, count, n_out, PROG, W, WD, Q, QD, IN, S0, A, B, C, V, WR);
+  npe_run(img_in, out, w_in, count, n_out, PROG, W, WD, Q, QD, IN, S0, A, B, C, V, WR, fm);
 }

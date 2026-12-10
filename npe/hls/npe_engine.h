@@ -2,6 +2,7 @@
 #define NPE_ENGINE_H_
 
 #include "npe_conv.h"
+#include "npe_dma.h"
 #include "npe_dwconv.h"
 #include "npe_fc.h"
 #include "npe_out.h"
@@ -20,6 +21,10 @@ inline bool npe_step(const npe_instr_t &instr, NPE_BUF_PARAMS, NPE_MEM_PARAMS) {
   }
   if (d.run_fc) {
     npe_fc(d, NPE_BUF_ARGS, NPE_MEM_ARGS);
+    return true;
+  }
+  if (d.run_dma) {
+    npe_dma(d, NPE_BUF_ARGS);
     return true;
   }
   if (d.run_out) {

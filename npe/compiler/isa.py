@@ -25,6 +25,19 @@ Semantics (the NumPy reference in npe/ref/isa_ref.py is the definition):
                (detection heatmaps, segmentation, several heads in turn).
   op UPSAMPLE  nearest-neighbour upsample by sh x sw (2 x 2 in hardware):
                out(y, x) = A(y // sh, x // sw). Same type and scale.
+  op LOAD      copy view A (in D, the DRAM feature memory) to view O (on
+               chip): out = A, H x W x C, any pixel strides and channel
+               offsets on either side.
+  op STORE     the other way: view A (on chip) to view O (in D).
+               LOAD / STORE are what feature-map tiling (compiler/tiling.py)
+               is built from: a tensor too big for the chip lives in D and a
+               layer runs strip by strip through on-chip tiles. Nothing in
+               them is specific to tiling (spilling, a host-visible tensor,
+               ...).
+
+  Buffer D is byte-addressed DRAM, large: in the engine's program a D view's
+  word address is d_page * 65536 + base (pack.py); in the reference
+  program a base is an element address of any size.
 
   epilogue INTERLEAVE  out channel 2i = B channel i, 2i + 1 = result channel
                i (concat + channel shuffle of two branches, no extra pass).
@@ -57,7 +70,7 @@ Semantics (the NumPy reference in npe/ref/isa_ref.py is the definition):
 from dataclasses import dataclass, fields
 
 # ops
-OP_CONV, OP_POOL_MAX, OP_POOL_AVG, OP_GAP, OP_ADD, OP_OUT, OP_UPSAMPLE = range(7)
+OP_CONV, OP_POOL_MAX, OP_POOL_AVG, OP_GAP, OP_ADD, OP_OUT, OP_UPSAMPLE, OP_LOAD, OP_STORE = range(9)
 # epilogues
 EPI_NONE, EPI_INTERLEAVE, EPI_ADD = range(3)
 # activations
@@ -65,9 +78,10 @@ ACT_NONE, ACT_RELU, ACT_RELU6, ACT_LUT = range(4)
 # padding value
 PAD_ZERO, PAD_CONST = range(2)  # CONST: per-input-channel value from params
 # buffers: on-chip arena regions, plus the two AXI streams. V holds int32
-# vectors (GAP output, fc input); the others hold 8-bit tensors.
-BUF_IN, BUF_OUT, BUF_S0, BUF_A, BUF_B, BUF_C, BUF_V = range(7)
-BUF_NAMES = ["IN", "OUT", "S0", "A", "B", "C", "V"]
+# vectors (GAP output, fc input); the others hold 8-bit tensors. D is the
+# feature memory in DRAM (LOAD / STORE only).
+BUF_IN, BUF_OUT, BUF_S0, BUF_A, BUF_B, BUF_C, BUF_V, BUF_D = range(8)
+BUF_NAMES = ["IN", "OUT", "S0", "A", "B", "C", "V", "D"]
 
 
 @dataclass
@@ -119,6 +133,8 @@ class Instr:
     w_base: int = 0      # parameter block index (reference) / word base (hw)
     q_base: int = 0
     w_stream: int = 0    # hw: 1 = weights stream from DRAM through the W ring
+    d_page: int = 0      # hw: high 16 bits of the D view's word address (LOAD / STORE),
+                         # or of the image pixel address (a layer reading IN)
 
     def out_channels(self):
         return 2 * self.o_c if self.epi == EPI_INTERLEAVE else self.o_c
@@ -135,7 +151,8 @@ def c_header():
         "",
         "#include <stdint.h>",
         "",
-        "enum { NPE_OP_CONV, NPE_OP_POOL_MAX, NPE_OP_POOL_AVG, NPE_OP_GAP, NPE_OP_ADD, NPE_OP_OUT, NPE_OP_UPSAMPLE };",
+        "enum { NPE_OP_CONV, NPE_OP_POOL_MAX, NPE_OP_POOL_AVG, NPE_OP_GAP, NPE_OP_ADD, NPE_OP_OUT, NPE_OP_UPSAMPLE,",
+        "       NPE_OP_LOAD, NPE_OP_STORE };",
         "enum { NPE_EPI_NONE, NPE_EPI_INTERLEAVE, NPE_EPI_ADD };",
         "enum { NPE_ACT_NONE, NPE_ACT_RELU, NPE_ACT_RELU6, NPE_ACT_LUT };",
         "enum { NPE_PAD_ZERO, NPE_PAD_CONST };",

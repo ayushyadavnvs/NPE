@@ -6,7 +6,8 @@
 //   Q image (NPE_Q_WORDS words), QD image (NPE_QD_WORDS words)
 //   IN image (NPE_IN_PIXELS x NPE_IN_C bytes)
 //   per case: the instruction (NPE_INSTR_FIELDS x u16), buffers S0, A, B, C
-//             (one byte per channel) and V (4 bytes per channel) before it,
+//             (one byte per channel), V (4 bytes per channel) and D (the
+//             DRAM feature memory, one byte per channel) before it,
 //             the same after it, then u32 n_out and the n_out int32 values
 //             the instruction must stream to OUT
 #include <cstdio>
@@ -30,6 +31,10 @@ static npe_vword_t V[NPE_V_WORDS];
 static npe_dwword_t WD[NPE_WD_WORDS];
 static npe_qword_t Q[NPE_Q_WORDS];
 static npe_qdword_t QD[NPE_QD_WORDS];
+static npe_word_t FM[NPE_FM_WORDS]; // feature memory in DRAM (buffer D)
+
+static void load_fm(FILE *f);
+static int diff_fm(FILE *f);
 
 static std::vector<uint8_t> read_bytes(FILE *f, size_t n) {
   std::vector<uint8_t> v(n);
@@ -75,6 +80,22 @@ template <int BITS, int N> static void load_mem(ap_uint<BITS> (&mem)[N], FILE *f
       mem[w].range(8 * k + 7, 8 * k) = img[(size_t)w * BITS / 8 + k];
 }
 
+static void load_fm(FILE *f) {
+  std::vector<uint8_t> img = read_bytes(f, (size_t)NPE_FM_WORDS * NPE_P);
+  for (int w = 0; w < NPE_FM_WORDS; w++)
+    for (int k = 0; k < NPE_P; k++)
+      FM[w].range(8 * k + 7, 8 * k) = img[NPE_P * w + k];
+}
+
+static int diff_fm(FILE *f) {
+  std::vector<uint8_t> img = read_bytes(f, (size_t)NPE_FM_WORDS * NPE_P);
+  int bad = 0;
+  for (int w = 0; w < NPE_FM_WORDS; w++)
+    for (int k = 0; k < NPE_P; k++)
+      bad += ((uint8_t)FM[w].range(8 * k + 7, 8 * k) != img[NPE_P * w + k]);
+  return bad;
+}
+
 static void load_in(FILE *f) {
   std::vector<uint8_t> img = read_bytes(f, (size_t)NPE_IN_PIXELS * NPE_IN_C);
   for (int p = 0; p < NPE_IN_PIXELS; p++)
@@ -105,9 +126,10 @@ int main(int argc, char **argv) {
     load(B, f);
     load(C, f);
     load_mem(V, f);
+    load_fm(f);
     hls::stream<npe_acc_t> OUT;
     bool ran = npe_step(instr, NPE_BUF_ARGS, NPE_MEM_ARGS);
-    int bad = diff(S0, f) + diff(A, f) + diff(B, f) + diff(C, f) + diff_v(f);
+    int bad = diff(S0, f) + diff(A, f) + diff(B, f) + diff(C, f) + diff_v(f) + diff_fm(f);
     uint32_t n_out;
     fread(&n_out, 4, 1, f);
     std::vector<uint8_t> want = read_bytes(f, 4 * n_out);

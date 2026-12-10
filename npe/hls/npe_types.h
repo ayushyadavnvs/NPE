@@ -49,6 +49,12 @@ typedef ap_uint<8 * NPE_IN_C> npe_pixel_t;      // one input image pixel
 // image layer packs IN_PPW pixels of a kernel row into one word) per cycle.
 #define NPE_IN_ROWS ((NPE_IN_PIXELS + NPE_IN_PPB - 1) / NPE_IN_PPB + 1)
 
+// FM is the feature memory in DRAM (buffer D): NPE_FM_WORDS words of P
+// bytes, reached only by LOAD / STORE (npe_dma.h) through an AXI master.
+#ifndef NPE_FM_WORDS
+#define NPE_FM_WORDS 1
+#endif
+
 // Feature buffers S0, A, B, C: NB banks, word w in bank w % NB, row w / NB.
 // IN (the input image) is a read-only memory of pixels (above). V holds int32
 // vectors (GAP sums, fc input). OUT is the output stream of int32 results.
@@ -59,8 +65,8 @@ typedef ap_uint<8 * NPE_IN_C> npe_pixel_t;      // one input image pixel
       npe_word_t A[NPE_NB][NPE_ROWS(NPE_BUF_A_WORDS)],                         \
       npe_word_t B[NPE_NB][NPE_ROWS(NPE_BUF_B_WORDS)],                         \
       npe_word_t C[NPE_NB][NPE_ROWS(NPE_BUF_C_WORDS)],                         \
-      npe_vword_t V[NPE_V_WORDS], hls::stream<npe_acc_t> &OUT
-#define NPE_BUF_ARGS IN, S0, A, B, C, V, OUT
+      npe_vword_t V[NPE_V_WORDS], hls::stream<npe_acc_t> &OUT, npe_word_t *FM
+#define NPE_BUF_ARGS IN, S0, A, B, C, V, OUT, FM
 // Weight streaming (see npe_wstream.h). W holds the resident words at
 // 0 .. NPE_W_RING_BASE - 1, then a ring of NPE_W_RING words (a power of two,
 // 0 = no streamed layers) that layers with w_stream read from. Their words

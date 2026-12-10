@@ -43,7 +43,7 @@ STD = np.array([0.229, 0.224, 0.225])
 
 
 def fetch(name):
-    url = MODELS[name]["url"]
+    url = spec(name)["url"]
     path = os.path.join(DIR, "src", os.path.basename(url))
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -53,13 +53,23 @@ def fetch(name):
     return path
 
 
+def spec(name):
+    """MODELS entry; 'yolov8n_<img>' is yolov8n at another input size."""
+    if name in MODELS:
+        return MODELS[name]
+    base, _, img = name.rpartition("_")
+    if base in MODELS and MODELS[base]["kind"] == "yolo" and img.isdigit():
+        return dict(MODELS[base], img=int(img))
+    raise KeyError(name)
+
+
 def prepare(name):
     """Path of the model's QDQ ONNX (built on first use)."""
     out = os.path.join(DIR, f"{name}.onnx")
     if os.path.exists(out):
         return out
     os.makedirs(DIR, exist_ok=True)
-    kind = MODELS[name]["kind"]
+    kind = spec(name)["kind"]
     if kind == "golden":
         from npe.frontend.export_golden import export
         onnx.save(export(), out)
@@ -73,9 +83,10 @@ def prepare(name):
         ptq.run(f, out, os.path.join(OLD, "data", "board_test"), 64, MEAN, STD)
     elif kind == "yolo":     # input / 255, no mean: zero point 0
         from npe.frontend import ptq, yolo
-        f = os.path.join(DIR, "src", f"{name}_{MODELS[name]['img']}_float.onnx")
+        m = spec(name)
+        f = os.path.join(DIR, "src", f"{name.split('_')[0]}_{m['img']}_float.onnx")
         if not os.path.exists(f):
-            yolo.export(fetch(name), f, MODELS[name]["img"])
+            yolo.export(fetch(name), f, m["img"])
         ptq.run(f, out, os.path.join(OLD, "data", "board_test"), 64, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
     else:
         from npe.frontend.tflite2onnx import convert

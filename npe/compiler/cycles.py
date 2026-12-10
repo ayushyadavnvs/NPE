@@ -18,6 +18,7 @@ P = pack.P
 # pipeline depths from the csynth log (7c0b738)
 DEPTH = {"conv": 13, "dw": 11, "pool": 5, "gap": 4, "fc": 4}
 CALL = 10   # decode + call per instruction
+DDR_LAT = 60  # LOAD / STORE: AXI read latency to the first word (cycles)
 
 
 def cdiv(a, b):
@@ -33,6 +34,8 @@ def instr_cycles(I, po=1, pi=1, pc=1, rq=None, rqc=None, ppw=1):
     if pack.is_fc(I):
         cin_w = I.a_c // P
         return "fc", cout_w * (cin_w + DEPTH["fc"] + P) + CALL, I.o_c * I.a_c
+    if I.op in (isa.OP_LOAD, isa.OP_STORE):   # feature DMA: one word per cycle
+        return "dma", I.a_h * I.a_w * cout_w + DDR_LAT + CALL, 0
     if I.op == isa.OP_UPSAMPLE:     # window unit, one 1x1 tap per output pixel
         return "up", pix * cdiv(cout_w, pc) + DEPTH["dw"] + CALL, 0
     if I.op == isa.OP_POOL_MAX:

@@ -285,3 +285,41 @@ LUT, BRAM_18K and URAM give the board share in brackets.
 | 4/2/8 | 178 | 44 | 114 | 29k |
 
   Weight traffic is 3.1 MB per frame (~320 MB/s at 103 fps). The 4/x/8 builds put a lot in LUTRAM; the plan will need checking against csynth.
+
+---
+
+## Part 4: Feature-map tiling to DRAM (approved by ayush on 2026-12-10: "make it generic")
+
+### T1. DRAM feature memory, LOAD / STORE, generic tiling pass
+- **ISA:** buffer `D` (the feature memory in DRAM) and ops `LOAD` (D view to on-chip view) and `STORE` (on-chip view to D view). Both sides are ordinary views (H x W x C, pixel stride, channel offset), so a row strip of a big tensor, a channel range of a concat, or a whole tensor are all one instruction. New field `d_page`: the high 16 bits of the D view's 32-bit word address (up to 32 GB). On a layer reading the image, `d_page` + `a_base` is the first pixel, so an image layer can run on a strip of the image too.
+- **HLS:**
+  - `npe_dma.h` (only with `NPE_HAS_DMA`): one word per cycle, pixel by pixel, through the existing on-chip read / write networks on one side and the new `FM` pointer on the other.
+  - `npe_top`: new AXI master port `fm` (bundle `fmem`, depth `NPE_FM_WORDS`), address set once by the host over AXI-Lite. `FM` is passed with the feature buffers (`NPE_BUF_PARAMS`).
+  - `npe_decode.h`: D views get `d_page << 16` added; the image base is a pixel address.
+- **Compiler:**
+  - `compiler/tiling.py`: `split(I, tiles)` takes **any** instruction whose A, B or output view is in D and returns the LOAD / strip / STORE sequence. It knows only how each op maps output rows to input rows (windowed ops: conv, depthwise, pool; upsample; row-for-row: OUT, copies) and fixes the top and bottom padding per strip. The strip height is the largest that fits the three tiles. GAP is never split (its input must fit a tile). No model or front-end knowledge in it, so later ops only need their row mapping.
+  - `onnx_import.py`: `import_model(model, dram_kb=, tile_kb=)`. Storage groups larger than `dram_kb` go to D (own interval allocator with liveness reuse). Three tiles (`a`, `b`, `o`) are reserved on chip; tile `a` and tile `b` are kept in different buffers, and an on-chip operand read together with a tile avoids that tile's buffer.
+  - `pack.py`: strips of a layer share one packed weight set (resident) or one set of Q words (streamed); bases of D views and of the image are split into `d_page` + low 16 bits.
+  - `wstream.py`: a tiled layer's weights stay on chip if at most 16 KB, otherwise they stream again for every strip.
+  - `cycles.py`: LOAD / STORE at one word per cycle plus 60 cycles of DDR latency.
+- **Verified:**
+  - The tiled reference program gives results identical to the untiled one: YOLOv8n @192 (`dram_kb` 32), YOLOv8n @320 (64), MobileNetV2 1.0 @224 (64).
+  - HLS top level C sim, tiled, weights streamed: YOLOv8n @192 1/1, YOLOv8n @320 1/1, MobileNetV2 @224 1/1, bit-exact vs the reference.
+  - `test_engine`: random LOAD / STORE cases at DRAM addresses above 64K words (mutating the page shift makes them fail), at 1/1/1/1/1 and 4/2/8/3/3. ShuffleNet golden 104/104 via ONNX; `test_top` ShuffleNet streamed and MNV2.
+  - Detections, YOLOv8n @320 tiled (`tests/test_yolo.py yolov8n_320 64`): bus.jpg 5/5 boxes (mean IoU 0.96), zidane.jpg 2/2 (0.99) vs the float model.
+- **Estimates (cycle model + memplan, KV260 @200 MHz, not synthesized):**
+
+| Model | Build | dram_kb | fps | DMA share | Feature DDR traffic | Fits KV260 |
+|---|---|---|---|---|---|---|
+| YOLOv8n @320 | 1/1/1 | 64 | 10.6 | 5% | 7.6 MB/frame | yes |
+| YOLOv8n @320 | 2/1/4 | 64 | 19.5 | 9% | 7.6 MB | yes |
+| YOLOv8n @320 | 4/1/8 | 64 | 31.6 | 15% | 7.6 MB | yes |
+| YOLOv8n @320 | 4/1/8 | 128 | 33.7 | 10% | 4.5 MB | yes |
+| MobileNetV2 @224 | 1/1/1 | 64 | 22.8 | 19% | 12.9 MB | yes |
+| MobileNetV2 @224 | 4/1/8 | 64 | 60.9 | 50% | 12.9 MB | no: the 1000-class fc |
+
+- **Known limits, next steps:**
+  - The DMA moves one 8-byte word per cycle and does not overlap with compute. That is the 15-50% DMA share above. Next: NB words per cycle (a 512-bit AXI port at NB 8) and double-buffered tiles (LOAD of the next strip during the current one).
+  - Each layer goes to DRAM and back; fusing 2-3 layers per strip would cut the traffic.
+  - The fc layer packs one P x P block per W word, so at PO x PI > 1 most of each W word is empty, and fc cannot stream: MobileNetV2's 1000-class fc alone is 5 MB of W at 4/1/8. Not a tiling issue, but it is what stops MNV2 @224 at 4/1/8.
+  - The input image still sits whole in IN (307 KB at 320 x 320).

@@ -9,6 +9,9 @@
 #ifndef NPE_HAS_LUT
 #define NPE_HAS_LUT 0 // no activation tables unless the program has one
 #endif
+#ifndef NPE_HAS_DMA
+#define NPE_HAS_DMA 0 // no DRAM feature memory unless the program has LOAD / STORE
+#endif
 #ifndef NPE_HAS_UP
 #define NPE_HAS_UP 0 // no 2x upsample unless the program has one
 #endif
@@ -23,6 +26,8 @@ struct npe_dec_t {
   bool run_gap;      // global average pool (sum) into V
   bool run_fc;       // fully connected: V in, int32 out to OUT
   bool run_out;      // feature map of A out to OUT (op OUT)
+  bool run_dma;      // LOAD (D -> on chip) or STORE (on chip -> D)
+  bool load;         // LOAD (else STORE)
   bool up;           // 2x nearest upsample: a pool with a 1x1 window whose
                      // input pixel advances every second output pixel / row
   bool lut;          // activation table (act LUT) after the requant
@@ -76,6 +81,8 @@ inline npe_dec_t npe_decode(const npe_instr_t &I) {
   d.run_fc = (I.op == NPE_OP_CONV && I.a_buf == NPE_BUF_V && I.raw_out);
   d.run_out = NPE_HAS_OUT && (I.op == NPE_OP_OUT);
   d.up = NPE_HAS_UP && (I.op == NPE_OP_UPSAMPLE);
+  d.load = (I.op == NPE_OP_LOAD);
+  d.run_dma = NPE_HAS_DMA && (d.load || I.op == NPE_OP_STORE);
   d.run_pool = d.run_pool || d.up;
   d.lut = NPE_HAS_LUT && (I.act == NPE_ACT_LUT);
   d.o_signed = I.o_signed;
@@ -102,7 +109,7 @@ inline npe_dec_t npe_decode(const npe_instr_t &I) {
   int o_pix = I.o_pix ? I.o_pix : out_c;
   int b_pix = I.b_pix ? I.b_pix : I.o_c;
   d.a_buf = I.a_buf;
-  d.a_first = from_in ? 0 : I.a_base + I.a_off / NPE_P;
+  d.a_first = from_in ? ((int)I.d_page << 16) + I.a_base : I.a_base + I.a_off / NPE_P;
   d.a_step = from_in ? 1 : a_pix / NPE_P;
   d.a_h = I.a_h;
   d.a_w = I.a_w;
@@ -128,6 +135,11 @@ inline npe_dec_t npe_decode(const npe_instr_t &I) {
   d.o_buf = I.o_buf;
   d.o_first = I.o_base + I.o_off / NPE_P;
   d.o_step = o_pix / NPE_P;
+  // A view in D (DRAM): 32-bit word address, high half in d_page.
+  if (I.a_buf == NPE_BUF_D)
+    d.a_first += (int)I.d_page << 16;
+  if (I.o_buf == NPE_BUF_D)
+    d.o_first += (int)I.d_page << 16;
 
   // Output range of the type, then ReLU raises the lower bound to 0.
   int bits = I.o_bits;

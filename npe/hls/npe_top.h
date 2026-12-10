@@ -25,6 +25,10 @@
 //            any other AXI-Stream source. Unused in builds without streamed
 //            layers (NPE_W_RING 0).
 //
+//   fm       AXI master: the feature memory in DRAM (NPE_FM_WORDS words of
+//            P bytes) for tensors too big for the chip (LOAD / STORE).
+//            Unused in builds without them.
+//
 //   mode     what this call does (below); count: words to load, or number of
 //            instructions to run; n_out: results to send in NPE_RUN.
 enum { NPE_RUN = 0, NPE_LOAD_PROG = 1, NPE_LOAD_W = 2, NPE_LOAD_WD = 3, NPE_LOAD_Q = 4,
@@ -41,6 +45,6 @@ typedef ap_uint<16 * NPE_INSTR_FIELDS> npe_pword_t; // one packed instruction
 void npe_top(hls::stream<npe_load_beat_t> &load_in,
              hls::stream<npe_img_beat_t> &img_in,
              hls::stream<npe_out_beat_t> &out, hls::stream<npe_ws_t> &w_in,
-             int mode, int count, int n_out);
+             npe_word_t *fm, int mode, int count, int n_out);
 
 #endif // NPE_TOP_H_

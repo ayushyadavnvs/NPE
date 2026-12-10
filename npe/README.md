@@ -15,8 +15,10 @@ rationale: the "Generalization plan" section of the project analysis doc.
 | `frontend/models.py` | The models: download and convert to QDQ ONNX in `npe/build/models/` (ShuffleNetV2 x0.5/x1.0, MobileNetV2, MLPerf Tiny ResNet-8, DS-CNN, VWW and AD, FOMO) |
 | `tests/test_onnx_import.py` | Importer checks: golden 104 bit-exact, each model vs ONNX Runtime / TFLite, per instruction vs ONNX Runtime, `--hw` through the HLS top level |
 | `compiler/lower_shufflenet.py` | Earlier hand-written front end for the old ShuffleNet `weights.bin` (kept as a cross-check) |
+| `compiler/tiling.py` | Feature-map tiling: any layer whose tensors live in DRAM (buffer D) becomes row strips that LOAD their input rows (with the window's halo) into on-chip tiles, run, and STORE their output rows; front-end independent (`import_model(..., dram_kb=)` uses it) |
+| `frontend/yolo.py` | YOLO export with raw head outputs, and the host side (DFL, box decode, NMS) |
 | `compiler/pack.py` | Packs a program's weights and quant constants into the engine's word memories and writes `npe_config.h` |
-| `hls/` | The HLS engine: `npe_decode.h` (instruction to datapath settings), `npe_conv.h` (dense KxK conv unit with padding), `npe_dwconv.h` (the window unit: depthwise conv, max pool, and global average pool into V), `npe_fc.h` (fully connected, int32 out to the OUT stream), `npe_out.h` (feature map out to the OUT stream, op OUT; only in builds that use it), `npe_engine.h` (dispatch) |
+| `hls/` | The HLS engine: `npe_decode.h` (instruction to datapath settings), `npe_conv.h` (dense KxK conv unit with padding), `npe_dwconv.h` (the window unit: depthwise conv, max pool, and global average pool into V), `npe_fc.h` (fully connected, int32 out to the OUT stream), `npe_out.h` (feature map out to the OUT stream, op OUT; only in builds that use it), `npe_dma.h` (LOAD / STORE between on-chip buffers and the DRAM feature memory, an AXI master; only in builds that use it), `npe_engine.h` (dispatch) |
 | `tb/tb_engine.cpp`, `tests/test_engine.py` | Engine compiled with g++ vs the reference, instruction by instruction (ShuffleNet + random cases) |
 | `hls/npe_top.h/.cpp` | Top level: AXI-Lite control, program/weight loading and image input over AXI-Stream, int32 results out over AXI-Stream |
 | `compiler/build.py` | Writes `npe_config.h` and `load.bin` (the host's load stream) for a model |

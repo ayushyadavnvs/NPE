@@ -12,6 +12,7 @@
 from npe.compiler import pack
 
 P = pack.P
+STRIP_RESIDENT = 16 * 1024   # bytes: a tiled layer's weights up to this stay on chip
 
 
 def layer_bytes(I, po, pi):
@@ -25,7 +26,15 @@ def layer_bytes(I, po, pi):
 
 def choose(prog, mode="none", budget_kb=None, po=1, pi=1, pc=1):
     """Set of program indices whose weights stream."""
-    cand = [n for n, I in enumerate(prog) if pack.streamable(I)]
+    # The strips of a tiled layer (compiler/tiling.py) share one weight set.
+    # Small sets (up to STRIP_RESIDENT bytes) stay on chip rather than being
+    # streamed once per strip; larger ones stream again for every strip.
+    uses = {}
+    for I in prog:
+        if I.op == pack.isa.OP_CONV:
+            uses[I.w_base] = uses.get(I.w_base, 0) + 1
+    cand = [n for n, I in enumerate(prog) if pack.streamable(I) and
+            (uses[I.w_base] == 1 or layer_bytes(I, po, pi) > STRIP_RESIDENT)]
     if mode == "none":
         return set()
     if mode == "all":

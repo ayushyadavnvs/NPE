@@ -11,7 +11,8 @@
            design: ONNX Runtime and TFLite requantize in float / gemmlowp
            and requantize tensors the engine keeps at full precision.
   --hw     each model through the HLS top level (C++ build of npe_top, CPU
-           only) vs the reference interpreter: bit-exact.
+           only) vs the reference interpreter: bit-exact. With --dram-kb,
+           big tensors live in DRAM and their layers are tiled.
 """
 import argparse
 import os
@@ -62,7 +63,7 @@ def compare(name, n):
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     sess = ort.InferenceSession(path, so, providers=["CPUExecutionProvider"])
     tfl = None
-    if models.MODELS[name]["kind"] == "tflite":
+    if models.spec(name)["kind"] == "tflite":
         from ai_edge_litert.interpreter import Interpreter
         tfl = Interpreter(models.fetch(name), experimental_preserve_all_tensors=True)
         tfl.allocate_tensors()
@@ -194,9 +195,9 @@ def layerwise(name, n):
     return 0
 
 
-def hw(name, n):
-    p = import_model(models.prepare(name))
-    d = os.path.join(BUILD, f"onnx_{name}")
+def hw(name, n, dram_kb=None, tile_kb=None):
+    p = import_model(models.prepare(name), dram_kb, tile_kb)
+    d = os.path.join(BUILD, f"onnx_{name}" + (f"_d{dram_kb:g}" if dram_kb else ""))
     os.makedirs(d, exist_ok=True)
     dirs = []
     for k, x in enumerate(models.inputs(name, n, p)):
@@ -241,12 +242,14 @@ def main():
     ap.add_argument("n", nargs="?", type=int, default=20)
     ap.add_argument("--models", default=",".join(models.MODELS))
     ap.add_argument("--hw", action="store_true")
+    ap.add_argument("--dram-kb", type=float, help="--hw: tensors above this live in DRAM, tiled")
+    ap.add_argument("--tile-kb", type=float, help="--hw: size of each on-chip tile (default dram-kb)")
     a = ap.parse_args()
     names = a.models.split(",")
     bad = 0
     if a.hw:
         for nm in names:
-            bad += hw(nm, a.n)
+            bad += hw(nm, a.n, a.dram_kb, a.tile_kb)
     else:
         bad += golden()
         for nm in names:

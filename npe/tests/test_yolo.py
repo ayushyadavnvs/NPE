@@ -3,17 +3,25 @@ bit-exact with the HLS top level, see test_onnx_import --hw) decoded on the
 host (npe/frontend/yolo.py), vs the float model's detections, on the two
 Ultralytics sample images.
 
-  python3 -m npe.tests.test_yolo      (needs ultralytics: images, class names)
+  python3 -m npe.tests.test_yolo [yolov8n_<img> [dram_kb]]   (needs ultralytics: images, class names)
 """
 import os, numpy as np, onnxruntime as ort, ultralytics
 from PIL import Image
 from npe.frontend.onnx_import import import_model
 from npe.frontend import models, yolo
 from npe.ref.isa_ref import Machine
-IMG = 192
-p = import_model(models.prepare('yolov8n'))
-fl = ort.InferenceSession('npe/build/models/src/yolov8n_192_float.onnx', providers=["CPUExecutionProvider"])
-shapes = [(I.o_h, I.o_w, I.o_c) for I in p.prog if I.op == 5]
+import sys
+NAME = sys.argv[1] if len(sys.argv) > 1 else 'yolov8n'
+IMG = models.spec(NAME)['img']
+DRAM_KB = float(sys.argv[2]) if len(sys.argv) > 2 else None
+p = import_model(models.prepare(NAME), dram_kb=DRAM_KB)
+fl = ort.InferenceSession(f'npe/build/models/src/yolov8n_{IMG}_float.onnx', providers=["CPUExecutionProvider"])
+shapes = {}                     # one head per name (a tiled head is several OUT strips)
+for I, nm in zip(p.prog, p.names):
+    if I.op == 5:
+        h, w, c = shapes.get(nm, (0, I.o_w, I.o_c))
+        shapes[nm] = (h + I.o_h, w, c)
+shapes = list(shapes.values())
 names = __import__('yaml').safe_load(open(os.path.dirname(ultralytics.__file__)+'/cfg/datasets/coco.yaml'))['names']
 def iou(a, b):
     x1, y1 = np.maximum(a[0], b[0]), np.maximum(a[1], b[1]); x2, y2 = np.minimum(a[2], b[2]), np.minimum(a[3], b[3])

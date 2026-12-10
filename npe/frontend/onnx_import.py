@@ -779,8 +779,14 @@ class Importer:
 
 # ------------------------------------------------------------ phase 2 ----
 class Lowering:
-    def __init__(self, imp):
+    def __init__(self, imp, dram_kb=None, tile_kb=None):
+        """dram_kb: tensors (storage groups) larger than this live in DRAM
+        (buffer D) and the layers that touch them run in row strips through
+        three on-chip tiles of tile_kb each (compiler/tiling.py). None: all
+        on chip."""
         self.imp = imp
+        self.dram = None if dram_kb is None else int(dram_kb * 1024)
+        self.tile = int((tile_kb or dram_kb or 0) * 1024)
         self.layers = imp.layers
         self.prog, self.params, self.names = [], [], []
 
@@ -1022,6 +1028,46 @@ class Lowering:
                 if p is not q:
                     avoid.setdefault(id(p), []).append(q)
                     avoid.setdefault(id(q), []).append(p)
+        # tensors too big for the chip: in DRAM, layers on them tiled
+        self.tiles = None
+        if self.dram is not None:
+            big = [g for g in self.groups if g.buf == -1 and g.last >= 0 and g.size > self.dram]
+            for g in big:
+                g.buf = isa.BUF_D
+            if big:
+                end = max(g.last for g in self.groups) + 1
+                t = {r: Storage(self.tile, first=-1, last=end) for r in "abo"}
+                self.groups += list(t.values())
+                self.tile_grp = t
+                avoid.setdefault(id(t["a"]), []).append(t["b"])
+                avoid.setdefault(id(t["b"]), []).append(t["a"])
+                for L in self.layers:     # an on-chip operand read with a tile
+                    if L.t < 0 or L.out is None:
+                        continue
+                    a = L.x.base_root().grp
+                    for b in (L.add, L.ib):
+                        if b is None:
+                            continue
+                        bg = b.base_root().grp
+                        if a.buf == isa.BUF_D and bg.buf != isa.BUF_D:
+                            avoid.setdefault(id(bg), []).append(t["a"])
+                            avoid.setdefault(id(t["a"]), []).append(bg)
+                        if bg.buf == isa.BUF_D and a.buf != isa.BUF_D and a.buf != isa.BUF_IN:
+                            avoid.setdefault(id(a), []).append(t["b"])
+                            avoid.setdefault(id(t["b"]), []).append(a)
+            dplaced, dpeak = [], 0
+            for gr in sorted(big, key=lambda g: g.first):
+                live = sorted((q.base, q.base + q.size) for q in dplaced
+                              if not (q.last < gr.first or q.first > gr.last))
+                base = 0
+                for lo, hi in live:
+                    if base + rup(gr.size) <= lo:
+                        break
+                    base = max(base, hi)
+                gr.base = base
+                dplaced.append(gr)
+                dpeak = max(dpeak, base + rup(gr.size))
+            self.dpeak = dpeak
         placed = {b: [] for b in HW_BUFS}
         peak = {b: 0 for b in HW_BUFS}
         for gr in sorted((g for g in self.groups if g.buf == -1 and g.last >= 0),
@@ -1045,6 +1091,9 @@ class Lowering:
             placed[gr.buf].append(gr)
             peak[gr.buf] = max(peak[gr.buf], gr.base + gr.size)
         self.peak = {b: n for b, n in peak.items() if n}
+        if getattr(self, "tile_grp", None):
+            self.tiles = {r: (g.buf, g.base, g.size) for r, g in self.tile_grp.items()}
+            self.peak[isa.BUF_D] = self.dpeak
         self.peak[isa.BUF_IN] = inp.h * inp.w * inp.c
         vs = [L.out.width for L in self.layers if L.kind == "gap"]
         if vs:
@@ -1082,8 +1131,7 @@ class Lowering:
             heads.append(np.full(x.h * x.w * x.c, x.scale))
             self.out_heads = heads
             self.out_scale = np.float64(x.scale) if len(heads) == 1 else np.concatenate(heads)
-            self.prog.append(I)
-            self.names.append(L.name)
+            self.push(I, L.name)
             return
         o = L.out
         oo = L.out_full if L.epi == isa.EPI_INTERLEAVE else o
@@ -1103,8 +1151,14 @@ class Lowering:
             I.op, I.o_c, I.o_h, I.o_w = isa.OP_GAP, x.width, 1, 1
         else:
             self.conv_params(L, I, x, o)
-        self.prog.append(I)
-        self.names.append(L.name)
+        self.push(I, L.name)
+
+    def push(self, I, name):
+        """One layer's instruction, or its strips when it touches DRAM."""
+        from npe.compiler import tiling
+        seq = tiling.split(I, self.tiles) if self.tiles else [I]
+        self.prog += seq
+        self.names += [name] * len(seq)
 
     def conv_params(self, L, I, x, o):
         imp = self.imp
@@ -1201,12 +1255,13 @@ class Lowering:
         return out
 
 
-def import_model(model):
-    """ONNX ModelProto or path -> Program."""
+def import_model(model, dram_kb=None, tile_kb=None):
+    """ONNX ModelProto or path -> Program. dram_kb: tensors above this many
+    KB live in DRAM and the layers on them are tiled (see Lowering)."""
     if isinstance(model, str):
         model = onnx.load(model)
     imp = Importer(model).run()
-    low = Lowering(imp).run()
+    low = Lowering(imp, dram_kb, tile_kb).run()
     s, z, off = imp.in_info
     return Program(low.prog, low.params, low.names, low.peak,
                    (imp.inp.h, imp.inp.w, imp.inp.c), imp.inp.signed, off, s, z,

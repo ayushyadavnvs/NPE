@@ -115,6 +115,11 @@ class Machine:
             r = self._pool_max(a, I)
         elif I.op == isa.OP_GAP:
             r = a.sum(axis=(0, 1), keepdims=True)
+        elif I.op in (isa.OP_LOAD, isa.OP_STORE):
+            assert (I.a_buf == isa.BUF_D) == (I.op == isa.OP_LOAD) and \
+                (I.o_buf == isa.BUF_D) == (I.op == isa.OP_STORE)
+            assert (I.o_h, I.o_w, I.o_c) == (I.a_h, I.a_w, I.a_c) and I.epi == isa.EPI_NONE
+            r = a
         elif I.op == isa.OP_UPSAMPLE:
             r = a.repeat(I.sh, axis=0).repeat(I.sw, axis=1)
             assert r.shape[:2] == (I.o_h, I.o_w) and I.o_c == I.a_c
